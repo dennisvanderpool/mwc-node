@@ -32,7 +32,7 @@ use crate::{util, Libp2pMessages, Libp2pPeers};
 /// * When running `mwc` with defaults, the V2 api is available at
 /// `localhost:3413/v2/foreign`
 /// * The endpoint only supports POST operations, with the json-rpc request as the body
-#[easy_jsonrpc_mw::rpc]
+#[easy_jsonrpc_mwc::rpc]
 pub trait ForeignRpc: Sync + Send {
 	/**
 	Networked version of [Foreign::get_header](struct.Foreign.html#method.get_header).
@@ -1280,10 +1280,18 @@ where
 		Foreign::push_transaction(self, tx, fluff, w(&self.chain)?.secp())
 	}
 	fn get_libp2p_peers(&self) -> Result<Libp2pPeers, Error> {
-		Foreign::get_libp2p_peers(self)
+		#[cfg(feature = "libp2p")]
+		return Foreign::get_libp2p_peers(self);
+
+		#[cfg(not(feature = "libp2p"))]
+		Err(Error::Internal("libp2p feature is disabled".into()))
 	}
 	fn get_libp2p_messages(&self) -> Result<Libp2pMessages, Error> {
-		Foreign::get_libp2p_messages(self)
+		#[cfg(feature = "libp2p")]
+		return Foreign::get_libp2p_messages(self);
+
+		#[cfg(not(feature = "libp2p"))]
+		Err(Error::Internal("libp2p feature is disabled".into()))
 	}
 }
 
