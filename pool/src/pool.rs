@@ -38,17 +38,19 @@ where
 	/// The blockchain
 	pub blockchain: Arc<B>,
 	pub name: String,
+	context_id: u32,
 }
 
 impl<B> Pool<B>
 where
 	B: BlockChain,
 {
-	pub fn new(chain: Arc<B>, name: String) -> Self {
+	pub fn new(context_id: u32, chain: Arc<B>, name: String) -> Self {
 		Pool {
 			entries: vec![],
 			blockchain: chain,
 			name,
+			context_id,
 		}
 	}
 
@@ -62,8 +64,15 @@ where
 	pub fn retrieve_tx_by_kernel_hash(&self, hash: Hash) -> Option<Transaction> {
 		for x in &self.entries {
 			for k in x.tx.kernels() {
-				if k.hash() == hash {
-					return Some(x.tx.clone());
+				match k.hash() {
+					Ok(k_hash) => {
+						if k_hash == hash {
+							return Some(x.tx.clone());
+						}
+					}
+					Err(e) => {
+						error!("Failed to build hash for Kernel, {}", e);
+					}
 				}
 			}
 		}
@@ -87,13 +96,14 @@ where
 		'outer: for x in &self.entries {
 			for k in x.tx.kernels() {
 				// rehash each kernel to calculate the block specific short_id
-				let short_id = k.short_id(&hash, nonce);
-				if kern_ids.contains(&short_id) {
-					txs.push(x.tx.clone());
-					found_ids.push(short_id);
-				}
-				if found_ids.len() == kern_ids.len() {
-					break 'outer;
+				if let Ok(short_id) = k.short_id(&hash, nonce) {
+					if kern_ids.contains(&short_id) {
+						txs.push(x.tx.clone());
+						found_ids.push(short_id);
+					}
+					if found_ids.len() == kern_ids.len() {
+						break 'outer;
+					}
 				}
 			}
 		}
@@ -157,7 +167,7 @@ where
 		let tx = transaction::aggregate(&txs, secp)?;
 
 		// Validate the single aggregate transaction "as pool", not subject to tx weight limits.
-		tx.validate(Weighting::NoLimit, secp)?;
+		tx.validate(self.context_id, Weighting::NoLimit, secp)?;
 
 		Ok(Some(tx))
 	}
@@ -208,13 +218,13 @@ where
 		debug!(
 			"add_to_pool [{}]: {} ({:?}) [in/out/kern: {}/{}/{}] pool: {} (at block {})",
 			self.name,
-			entry.tx.hash(),
+			entry.tx.hash().unwrap_or(Hash::default()),
 			entry.src,
 			entry.tx.inputs().len(),
 			entry.tx.outputs().len(),
 			entry.tx.kernels().len(),
 			self.size(),
-			header.hash(),
+			header.hash().unwrap_or(Hash::default()),
 		);
 	}
 
@@ -227,7 +237,7 @@ where
 	) -> Result<BlockSums, PoolError> {
 		// Validate the tx, conditionally checking against weight limits,
 		// based on weight verification type.
-		tx.validate(weighting, secp)?;
+		tx.validate(self.context_id, weighting, secp)?;
 
 		// Validate the tx against current chain state.
 		// Check all inputs are in the current UTXO set.
@@ -312,7 +322,10 @@ where
 
 		let offset = { header.total_kernel_offset().add(&tx.offset, &secp) }?;
 
-		let block_sums = self.blockchain.get_block_sums(&header.hash())?;
+		let block_sums =
+			self.blockchain.get_block_sums(&header.hash().map_err(|e| {
+				PoolError::Other(format!("header hash calculation error, {}", e))
+			})?)?;
 
 		// Verify the kernel sums for the block_sums with the new tx applied,
 		// accounting for overage and offset.
@@ -412,7 +425,7 @@ where
 					let bucket = &tx_buckets[pos];
 
 					if let Ok(new_bucket) =
-						bucket.aggregate_with_tx(entry.tx.clone(), weighting, secp)
+						bucket.aggregate_with_tx(self.context_id, entry.tx.clone(), weighting, secp)
 					{
 						if new_bucket.fee_rate >= bucket.fee_rate {
 							// Only aggregate if it would not reduce the fee_rate ratio.
@@ -524,6 +537,7 @@ impl Bucket {
 
 	fn aggregate_with_tx(
 		&self,
+		context_id: u32,
 		new_tx: Transaction,
 		weighting: Weighting,
 		secp: &Secp256k1,
@@ -531,7 +545,7 @@ impl Bucket {
 		let mut raw_txs = self.raw_txs.clone();
 		raw_txs.push(new_tx);
 		let agg_tx = transaction::aggregate(&raw_txs, secp)?;
-		agg_tx.validate(weighting, secp)?;
+		agg_tx.validate(context_id, weighting, secp)?;
 		Ok(Bucket {
 			fee_rate: agg_tx.fee_rate(),
 			raw_txs: raw_txs,

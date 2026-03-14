@@ -37,7 +37,7 @@ use mwc_util::secp::rand::Rng;
 use mwc_util::StopState;
 use rand::seq::SliceRandom;
 use rand::thread_rng;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -70,24 +70,26 @@ impl SegmenterResponder {
 		let dummy_adapter = Arc::new(NoopAdapter {});
 		debug!(
 			"Reading SegmenterResponder chain, genesis block: {}",
-			genesis.hash()
+			genesis.hash().unwrap()
 		);
 
 		// The original chain we're reading from
 		let res = SegmenterResponder {
 			chain: Arc::new(
 				chain::Chain::init(
+					0,
 					chain_src_dir.into(),
 					dummy_adapter.clone(),
 					genesis,
 					pow::verify_size,
 					false,
+					HashSet::new(),
 				)
 				.unwrap(),
 			),
 		};
 		let sh = res.chain.get_header_by_height(0).unwrap();
-		debug!("Source Genesis - {}", sh.hash());
+		debug!("Source Genesis - {}", sh.hash().unwrap());
 		res
 	}
 
@@ -140,25 +142,27 @@ impl DesegmenterRequestor {
 		let dummy_adapter = Arc::new(NoopAdapter {});
 		debug!(
 			"Reading DesegmenterRequestor chain, genesis block: {}",
-			genesis.hash()
+			genesis.hash().unwrap()
 		);
 
 		// The original chain we're reading from
 		let res = DesegmenterRequestor {
 			chain: Arc::new(
 				chain::Chain::init(
+					0,
 					chain_src_dir.into(),
 					dummy_adapter.clone(),
 					genesis,
 					pow::verify_size,
 					false,
+					HashSet::new(),
 				)
 				.unwrap(),
 			),
 			responder,
 		};
 		let sh = res.chain.get_header_by_height(0).unwrap();
-		debug!("Dest Genesis - {}", sh.hash());
+		debug!("Dest Genesis - {}", sh.hash().unwrap());
 		res
 	}
 
@@ -238,7 +242,7 @@ impl DesegmenterRequestor {
 			let max_height = src_chain.header_head().unwrap().height;
 
 			let header_pmmr = src_chain.get_header_pmmr_for_test();
-			let header_pmmr = header_pmmr.read();
+			let header_pmmr = header_pmmr.read().expect("RwLock failure");
 
 			let header = src_chain.get_block_header(&target_hash).unwrap();
 
@@ -352,7 +356,13 @@ impl DesegmenterRequestor {
 	}
 
 	pub fn check_roots(&self, archive_header_height: u64) {
-		let roots = self.chain.get_txhashset_for_test().read().roots().unwrap();
+		let roots = self
+			.chain
+			.get_txhashset_for_test()
+			.read()
+			.expect("RwLock failure")
+			.roots()
+			.unwrap();
 		let archive_header = self
 			.chain
 			.get_header_by_height(archive_header_height)
@@ -378,8 +388,9 @@ impl DesegmenterRequestor {
 	}
 }
 fn test_pibd_copy_impl(src_root_dir: &str, dest_root_dir: &str) {
-	global::set_global_chain_type(global::ChainTypes::Floonet);
-	let genesis = genesis::genesis_floo();
+	global::set_local_chain_type(global::ChainTypes::Floonet);
+	global::set_local_nrd_enabled(false);
+	let genesis = genesis::genesis_floo(0);
 
 	let src_responder = Arc::new(SegmenterResponder::new(src_root_dir, genesis.clone()));
 
@@ -391,7 +402,7 @@ fn test_pibd_copy_impl(src_root_dir: &str, dest_root_dir: &str) {
 
 	let headers_root_hash = src_responder.get_headers_root_hash();
 	let bitmap_root_hash = src_responder.get_bitmap_root_hash();
-	let genesis_hash = src_responder.chain.genesis().hash();
+	let genesis_hash = src_responder.chain.genesis().hash().unwrap();
 
 	let pibd_params = Arc::new(PibdParams::new());
 
@@ -409,7 +420,7 @@ fn test_pibd_copy_impl(src_root_dir: &str, dest_root_dir: &str) {
 
 	// Heads must be done. Now we should be able to request series of headers as we can do now
 	let mut headers_cache =
-		HeadersRecieveCache::new(dest_requestor.chain.clone(), &header_desegmenter);
+		HeadersRecieveCache::new(dest_requestor.chain.clone(), &header_desegmenter).unwrap();
 
 	while !dest_requestor.continue_copy_headers(&header_desegmenter, &mut headers_cache) {}
 
@@ -451,27 +462,32 @@ fn test_chain_validation() {
 	let src_root_dir = format!("/Users/bay/.mwc/main_orig/chain_data");
 	let dest_root_dir = format!("/Users/bay/.mwc/main_copy/chain_data");
 
-	global::set_global_chain_type(global::ChainTypes::Mainnet);
-	let genesis = genesis::genesis_main();
+	global::set_local_chain_type(global::ChainTypes::Mainnet);
+	global::set_local_nrd_enabled(true);
+	let genesis = genesis::genesis_main(0);
 
 	let dummy_adapter = Arc::new(NoopAdapter {});
 
 	// The original chain we're reading from
 	let src_chain = chain::Chain::init(
+		0,
 		src_root_dir.into(),
 		dummy_adapter.clone(),
 		genesis.clone(),
 		pow::verify_size,
 		false,
+		HashSet::new(),
 	)
 	.unwrap();
 
 	let dst_chain = chain::Chain::init(
+		0,
 		dest_root_dir.into(),
 		dummy_adapter.clone(),
 		genesis,
 		pow::verify_size,
 		false,
+		HashSet::new(),
 	)
 	.unwrap();
 
@@ -537,8 +553,8 @@ fn test_chain_validation() {
 			let max_height = cmp::min(fork_point.height + count, header_head.height);
 			let mut current = dst_chain.get_header_by_height(max_height).unwrap();
 			while current.height > fork_point.height {
-				if !dst_chain.is_orphan(&current.hash()) {
-					hashes.push(current.hash());
+				if !dst_chain.is_orphan(&current.hash().unwrap()) {
+					hashes.push(current.hash().unwrap());
 				}
 				current = dst_chain.get_previous_header(&current).unwrap();
 			}

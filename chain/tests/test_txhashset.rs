@@ -36,26 +36,28 @@ fn clean_output_dir(dir_name: &str) {
 #[test]
 fn test_unexpected_zip() {
 	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(false);
 	let db_root = format!(".mwc_txhashset_zip");
 	let secp = Secp256k1::with_caps(ContextFlag::Commit);
 	clean_output_dir(&db_root);
 	{
-		let chain_store = ChainStore::new(&db_root).unwrap();
+		let chain_store = ChainStore::new(0, &db_root).unwrap();
 		let store = Arc::new(chain_store);
 		txhashset::TxHashSet::open(db_root.clone(), store.clone(), None, &secp).unwrap();
-		let head = BlockHeader::default();
+		let head = BlockHeader::default(0);
 		// First check if everything works out of the box
 		assert!(txhashset::zip_read(db_root.clone(), &head).is_ok());
 		let zip_path = Path::new(&db_root).join(format!(
 			"txhashset_snapshot_{}.zip",
-			head.hash().to_string()
+			head.hash().unwrap().to_string()
 		));
 		let zip_file = File::open(&zip_path).unwrap();
 		assert!(txhashset::zip_write(PathBuf::from(db_root.clone()), zip_file, &head).is_ok());
 		// Remove temp txhashset dir
-		let _ = fs::remove_dir_all(
-			Path::new(&db_root).join(format!("txhashset_zip_{}", head.hash().to_string())),
-		);
+		let _ = fs::remove_dir_all(Path::new(&db_root).join(format!(
+			"txhashset_zip_{}",
+			head.hash().unwrap().to_string()
+		)));
 		// Then add strange files in the original txhashset folder
 		File::create(&Path::new(&db_root).join("txhashset").join("badfile"))
 			.expect("problem creating a file");
@@ -88,9 +90,10 @@ fn test_unexpected_zip() {
 		);
 
 		assert!(txhashset::zip_read(db_root.clone(), &head).is_ok());
-		let _ = fs::remove_dir_all(
-			Path::new(&db_root).join(format!("txhashset_zip_{}", head.hash().to_string())),
-		);
+		let _ = fs::remove_dir_all(Path::new(&db_root).join(format!(
+			"txhashset_zip_{}",
+			head.hash().unwrap().to_string()
+		)));
 		let zip_file = File::open(zip_path).unwrap();
 		let _ = fs::remove_dir_all(Path::new(&db_root).join("txhashset"));
 		assert!(txhashset::zip_write(PathBuf::from(db_root.clone()), zip_file, &head).is_ok());

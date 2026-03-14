@@ -29,25 +29,35 @@ use crate::p2p::ChainAdapter;
 use crate::util::StopState;
 use chrono::prelude::{DateTime, Utc};
 use chrono::Duration;
+use mwc_core::global::PEER_PING_INTERVAL_SECONDS;
+use mwc_p2p::tor::arti::is_arti_healthy;
+use mwc_p2p::types::PeerAdvertised;
 use mwc_p2p::PeerAddr::Onion;
-use mwc_p2p::{msg::PeerAddrs, Capabilities, P2PConfig};
+use mwc_p2p::{msg::PeerAddrs, network_status, Capabilities, P2PConfig};
 use rand::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::ToSocketAddrs;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::{thread, time};
+use sysinfo::{CpuRefreshKind, RefreshKind, System};
 
-const CONNECT_TO_SEED_INTERVAL: i64 = 15;
+const CONNECT_TO_SEED_INTERVAL: i64 = 30;
 const EXPIRE_INTERVAL: i64 = 3600;
-const PEERS_CHECK_TIME_FULL: i64 = 30;
-const PEERS_CHECK_TIME_BOOST: i64 = 3;
+const PEERS_CHECK_TIME_FULL: i64 = 60;
+const PEERS_CHECK_TIME_BOOST: i64 = 10;
 const PEERS_MONITOR_INTERVAL: i64 = 60;
 const PEERS_LISTEN_MIN_INTERVAL: i64 = 600; // Interval to add some new peers even if everything is fine
+const PEER_ACTIVE_BOOST_INTERVAL: i64 = 40; // How many seconds we can explore peers actively since any a new one was discovered
 
 const PEER_RECONNECT_INTERVAL: i64 = 600;
-const PEER_MAX_INITIATE_CONNECTIONS: usize = 50;
+const SEED_RECONNECT_INTERVAL: i64 = 60;
+const PEER_MAX_INITIATE_CONNECTIONS: usize = 30;
 
-const PEER_PING_INTERVAL: i64 = 10;
+// Clean up peers chances 1/100. Cleaning interval is 1 hour. I think we should be good with preventing much of the noise.
+const DELETE_ABSOLETE_PEER_CHANCES: u32 = 150;
+
+const PEER_Q_EXPECTED_SIZE: usize = PEER_MAX_INITIATE_CONNECTIONS;
 
 pub fn connect_and_monitor(
 	p2p_server: Arc<p2p::Server>,
@@ -63,7 +73,6 @@ pub fn connect_and_monitor(
 
 			// open a channel with a listener that connects every peer address sent below
 			// max peer count
-			let (tx, rx) = mpsc::channel();
 			let seed_list = seed_list();
 
 			// check seeds first
@@ -75,8 +84,15 @@ pub fn connect_and_monitor(
 			let mut listen_time = now.clone();
 
 			let mut connecting_history: HashMap<PeerAddr, DateTime<Utc>> = HashMap::new();
+			let mut listen_q_addrs: VecDeque<PeerAddr> = VecDeque::new();
 
-			connect_to_seeds_and_peers(peers.clone(), tx.clone(), &seed_list, config.clone());
+			connect_to_seeds_and_peers(
+				peers.clone(),
+				&mut listen_q_addrs,
+				&seed_list,
+				config.clone(),
+				PEER_Q_EXPECTED_SIZE,
+			);
 			seed_connect_time = Utc::now() + Duration::seconds(CONNECT_TO_SEED_INTERVAL);
 
 			#[cfg(feature = "libp2p")]
@@ -84,16 +100,23 @@ pub fn connect_and_monitor(
 
 			let mut prev_ping = Utc::now();
 
-			let mut listen_q_addrs: Vec<PeerAddr> = Vec::new();
 			let mut connection_threads: Vec<thread::JoinHandle<()>> = Vec::new();
+
+			let network_last_outage_time = AtomicI64::new(0);
+
+			peers.reset_last_peer_add_timestamp();
+
+			// CPU usage in the range 0.0 - 1.0
+			let mut cpu_usage: f64 = 0.0;
 
 			loop {
 				if stop_state.is_stopped() {
 					break;
 				}
 				// Pause egress peer connection request. Only for tests.
-				if stop_state.is_paused() {
+				if stop_state.is_paused() || !p2p_server.is_ready() {
 					thread::sleep(time::Duration::from_secs(1));
+					cpu_usage = 0.0;
 					continue;
 				}
 
@@ -106,9 +129,10 @@ pub fn connect_and_monitor(
 						info!("No peers connected, trying to reconnect to seeds!");
 						connect_to_seeds_and_peers(
 							peers.clone(),
-							tx.clone(),
+							&mut listen_q_addrs,
 							&seed_list,
 							config.clone(),
+							PEER_Q_EXPECTED_SIZE,
 						);
 						seed_connect_time = now + Duration::seconds(CONNECT_TO_SEED_INTERVAL);
 					}
@@ -116,63 +140,80 @@ pub fn connect_and_monitor(
 
 				// Check for and remove expired peers from the storage
 				if now > expire_check_time {
-					peers.remove_expired();
+					peers.remove_expired(DELETE_ABSOLETE_PEER_CHANCES);
 					expire_check_time = now + Duration::seconds(EXPIRE_INTERVAL);
 				}
 
-				let request_more_connections = now > listen_time;
+				let request_more_connections = now >= listen_time;
+				let has_enough_peers = peers.enough_outbound_peers();
+
+				let listen_q_is_empty = listen_q_addrs.is_empty();
 
 				// monitor peers first, then process sent requests with 'listen_for_addrs'
-				if now > peer_monitor_time
-					|| (request_more_connections && listen_q_addrs.is_empty())
-				{
+				if now > peer_monitor_time || (request_more_connections && listen_q_is_empty) {
 					// monitor additional peers if we need to add more
 					monitor_peers(
 						peers.clone(),
 						p2p_server.config.clone(),
 						use_tor_connection,
-						tx.clone(),
-						listen_q_addrs.is_empty(),
+						&mut listen_q_addrs,
 						request_more_connections,
+						&network_last_outage_time,
+						&mut connecting_history,
+						peers.get_advertised_peers(),
+						PEER_Q_EXPECTED_SIZE,
 					);
 
-					if peers.is_sync_mode() {
-						peer_monitor_time = now + Duration::seconds(PEERS_MONITOR_INTERVAL / 5); // every 12 seconds let's do the check
+					if peers.is_sync_mode() || !has_enough_peers {
+						peer_monitor_time = now
+							+ Duration::seconds(
+								PEERS_MONITOR_INTERVAL / 5
+									+ (PEERS_MONITOR_INTERVAL as f64 * 4.0 / 5.0 * cpu_usage)
+										as i64,
+							); // every 12 seconds let's do the check
 					} else {
 						peer_monitor_time = now + Duration::seconds(PEERS_MONITOR_INTERVAL); // once a minute checking
 					}
+
+					listen_time = now + Duration::seconds(PEERS_LISTEN_MIN_INTERVAL);
 				}
 
 				// make several attempts to get peers as quick as possible
 				// with exponential backoff
 				if now > peers_connect_time || request_more_connections {
 					let is_boost = peers.is_boosting_mode();
-					if peers.enough_outbound_peers() && !request_more_connections {
+					if has_enough_peers && !request_more_connections {
 						peers_connect_time = now + Duration::seconds(PEERS_CHECK_TIME_FULL);
 					} else {
 						// try to connect to any address sent to the channel
 						listen_for_addrs(
 							peers.clone(),
 							p2p_server.clone(),
-							&rx,
 							&mut connecting_history,
 							use_tor_connection,
 							&mut connection_threads,
 							&mut listen_q_addrs,
 							&seed_list,
 						);
-						let duration = if is_boost || !listen_q_addrs.is_empty() {
+
+						let outbound_was_discovered_boost = (now.timestamp()
+							- peers.get_last_peer_add_timestamp())
+							< PEER_ACTIVE_BOOST_INTERVAL;
+
+						let duration = if is_boost && outbound_was_discovered_boost {
 							PEERS_CHECK_TIME_BOOST
+								+ ((PEERS_CHECK_TIME_FULL - PEERS_CHECK_TIME_BOOST) as f64
+									* cpu_usage) as i64
 						} else {
 							PEERS_CHECK_TIME_FULL
 						};
+
 						peers_connect_time = now + Duration::seconds(duration);
-						listen_time = now + Duration::seconds(PEERS_LISTEN_MIN_INTERVAL);
 					}
 				}
 
 				// Ping connected peers on every 10s to monitor peers.
-				if Utc::now() - prev_ping > Duration::seconds(PEER_PING_INTERVAL) {
+				if Utc::now() - prev_ping > Duration::seconds(PEER_PING_INTERVAL_SECONDS) {
 					let total_diff = peers.total_difficulty();
 					let total_height = peers.total_height();
 					if let (Ok(total_diff), Ok(total_height)) = (total_diff, total_height) {
@@ -183,7 +224,19 @@ pub fn connect_and_monitor(
 					}
 				}
 
+				let mut system = System::new_with_specifics(
+					RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_cpu_usage()),
+				);
+
 				thread::sleep(time::Duration::from_secs(1));
+				system.refresh_cpu_usage();
+
+				let cpus = system.cpus();
+				let mut cpu_usage_sum = 0.0;
+				for cpu in cpus {
+					cpu_usage_sum += cpu.cpu_usage();
+				}
+				cpu_usage = cpu_usage_sum as f64 / cpus.len() as f64 / 100.0;
 			}
 		})
 }
@@ -192,9 +245,12 @@ fn monitor_peers(
 	peers: Arc<p2p::Peers>,
 	config: p2p::P2PConfig,
 	use_tor_connection: bool,
-	tx: mpsc::Sender<PeerAddr>,
-	load_peers_from_db: bool,
+	listen_q_addrs: &mut VecDeque<PeerAddr>,
 	request_more_connections: bool,
+	network_last_outage_time: &AtomicI64,
+	connecting_history: &mut HashMap<PeerAddr, DateTime<Utc>>,
+	advertised_peers: Arc<RwLock<HashMap<PeerAddr, PeerAdvertised>>>,
+	q_expected_size: usize,
 ) {
 	// regularly check if we need to acquire more peers and if so, gets
 	// them from db
@@ -232,10 +288,8 @@ fn monitor_peers(
 	let most_work_count = peers_iter().with_difficulty(|x| x >= max_diff).count();
 
 	debug!(
-		"monitor_peers: on {}:{}, {} connected ({} most_work). \
+		"monitor_peers: {} connected ({} most_work). \
 		 all {} = {} healthy + {} banned + {} defunct",
-		config.host,
-		config.port,
 		peers_count,
 		most_work_count,
 		total_count,
@@ -261,62 +315,94 @@ fn monitor_peers(
 
 	// loop over connected peers that can provide peer lists
 	// ask them for their list of peers
-	let mut connected_peers: Vec<PeerAddr> = vec![];
 	for p in peers
 		.iter()
 		.with_capabilities(Capabilities::PEER_LIST)
 		.connected()
 	{
-		trace!(
-			"monitor_peers: {}:{} ask {} for more peers",
-			config.host,
-			config.port,
-			p.info.addr,
-		);
+		trace!("monitor_peers: ask {} for more peers", p.info.addr,);
 		let _ = p.send_peer_request(
 			p2p::Capabilities::PEER_LIST | boost_peers_capabilities,
 			use_tor_connection,
 		);
-		connected_peers.push(p.info.addr.clone())
 	}
 
-	// Attempt to connect to any preferred peers.
-	let peers_preferred = config.peers_preferred.unwrap_or(PeerAddrs::default());
-	for p in peers_preferred {
-		if !connected_peers.is_empty() {
-			if !connected_peers.contains(&p) {
-				let _ = tx.send(p);
+	if network_last_outage_time.load(Ordering::Relaxed) != network_status::get_network_outage_time()
+	{
+		network_last_outage_time
+			.store(network_status::get_network_outage_time(), Ordering::Relaxed);
+		let connection_time_limit = Utc::now().timestamp() - 3600;
+		// Outage was recently detected, reverting recent Defuncts peers back to healthy
+		for peer in &defuncts {
+			if peer.last_connected > connection_time_limit {
+				let _ = peers.update_state(&peer.addr, p2p::State::Healthy);
 			}
-		} else {
-			let _ = tx.send(p);
+		}
+		// reset connection history
+		connecting_history.clear();
+		// Reset advertised_peers checking
+		{
+			let mut advertised_peers = advertised_peers.write().unwrap_or_else(|e| e.into_inner());
+			let advertised_peers = &mut *advertised_peers;
+			advertised_peers
+				.values_mut()
+				.for_each(|p| p.reset_checked());
 		}
 	}
 
-	// take a random defunct peer and mark it healthy: over a long enough period any
-	// peer will see another as defunct eventually, gives us a chance to retry
-	if let Some(peer) = defuncts.into_iter().choose(&mut thread_rng()) {
-		let _ = peers.update_state(&peer.addr, p2p::State::Healthy);
-	}
+	if listen_q_addrs.len() < q_expected_size {
+		// Attempt to connect to any preferred peers.
+		let peers_preferred = config.peers_preferred.unwrap_or(PeerAddrs::default());
+		for p in peers_preferred {
+			if !peers.is_known(&p) {
+				listen_q_addrs.push_front(p);
+			}
+		}
 
-	if load_peers_from_db {
+		let advertised_stage_sz = (q_expected_size + listen_q_addrs.len()) / 2;
+
+		// Taking some from advertized peers. Event if we check them before, still want to try them once more
+		{
+			let mut advertised_peers = advertised_peers.write().unwrap_or_else(|e| e.into_inner());
+			let advertised_peers = &mut *advertised_peers;
+			let mut advertized: Vec<PeerAdvertised> = advertised_peers.values().cloned().collect();
+			advertized.sort_by_key(|a| -a.calc_rank());
+			let now = Utc::now().timestamp();
+			for p in advertized.iter_mut() {
+				advertised_peers
+					.get_mut(&p.addr)
+					.map(|p| p.set_checked(now));
+				if !peers.is_known(&p.addr) && !connecting_history.contains_key(&p.addr) {
+					listen_q_addrs.push_back(p.addr.clone());
+
+					if listen_q_addrs.len() > advertised_stage_sz {
+						break;
+					}
+				}
+			}
+		}
+
 		// find some peers from our db
 		// and queue them up for a connection attempt
 		// intentionally make too many attempts (2x) as some (most?) will fail
 		// as many nodes in our db are not publicly accessible
 		let new_peers = peers.find_peers(p2p::State::Healthy, boost_peers_capabilities);
-
-		// Only queue up connection attempts for candidate peers where we
-		// are confident we do not yet know about this peer.
-		// The call to is_known() may fail due to contention on the peers map.
-		// Do not attempt any connection where is_known() fails for any reason.
-		let mut max_addresses = 0;
-		for p in new_peers {
-			if let Ok(false) = peers.is_known(&p.addr) {
-				tx.send(p.addr.clone()).unwrap();
-				max_addresses += 1;
-				if max_addresses > 20 {
+		for p in new_peers.iter() {
+			if !peers.is_known(&p.addr) && !connecting_history.contains_key(&p.addr) {
+				listen_q_addrs.push_back(p.addr.clone());
+				if listen_q_addrs.len() >= q_expected_size {
 					break;
 				}
+			}
+		}
+
+		if listen_q_addrs.len() < q_expected_size {
+			for peer in defuncts
+				.into_iter()
+				.filter(|p| p.last_connected > 0)
+				.choose_multiple(&mut thread_rng(), q_expected_size - listen_q_addrs.len())
+			{
+				listen_q_addrs.push_back(peer.addr.clone());
 			}
 		}
 	}
@@ -326,65 +412,77 @@ fn monitor_peers(
 // otherwise use the seeds provided.
 fn connect_to_seeds_and_peers(
 	peers: Arc<p2p::Peers>,
-	tx: mpsc::Sender<PeerAddr>,
+	listen_q_addrs: &mut VecDeque<PeerAddr>,
 	seed_list: &Vec<PeerAddr>,
 	config: P2PConfig,
+	q_expected_size: usize,
 ) {
 	let peers_deny = config.peers_deny.unwrap_or(PeerAddrs::default());
 
 	// If "peers_allow" is explicitly configured then just use this list
 	// remembering to filter out "peers_deny".
-	if let Some(peers) = config.peers_allow {
-		for addr in peers.difference(peers_deny.as_slice()) {
-			let _ = tx.send(addr);
+	if let Some(peers_allow) = config.peers_allow {
+		for addr in peers_allow.difference(peers_deny.as_slice()) {
+			if !peers.is_known(&addr) {
+				listen_q_addrs.push_front(addr);
+			}
 		}
 		return;
 	}
 
 	// Always try our "peers_preferred" remembering to filter out "peers_deny".
-	if let Some(peers) = config.peers_preferred {
-		for addr in peers.difference(peers_deny.as_slice()) {
-			let _ = tx.send(addr);
+	if let Some(peers_preferred) = config.peers_preferred {
+		for addr in peers_preferred.difference(peers_deny.as_slice()) {
+			if !peers.is_known(&addr) {
+				listen_q_addrs.push_front(addr);
+			}
 		}
 	}
 
-	// check if we have some peers in db
-	// look for peers that are able to give us other peers (via PEER_LIST capability)
-	let mut found_peers = peers.find_peers(
-		p2p::State::Healthy,
-		p2p::Capabilities::PEER_LIST | peers.get_boost_peers_capabilities(),
-	);
-	if found_peers.is_empty() {
-		found_peers = peers.find_peers(p2p::State::Healthy, p2p::Capabilities::PEER_LIST);
-	}
-
-	// if so, get their addresses, otherwise use our seeds
-	let peer_addrs = if found_peers.len() > 3 {
-		let mut peer_addrs = found_peers
-			.iter()
-			.map(|p| p.addr.clone())
-			.collect::<Vec<_>>();
-
-		if let Some(seed_addr) = seed_list.choose(&mut thread_rng()) {
-			peer_addrs.push(seed_addr.clone());
+	if listen_q_addrs.len() < q_expected_size {
+		// check if we have some peers in db
+		// look for peers that are able to give us other peers (via PEER_LIST capability)
+		let mut found_peers = peers.find_peers(
+			p2p::State::Healthy,
+			p2p::Capabilities::PEER_LIST | peers.get_boost_peers_capabilities(),
+		);
+		if found_peers.is_empty() {
+			found_peers = peers.find_peers(p2p::State::Healthy, p2p::Capabilities::PEER_LIST);
 		}
-		peer_addrs
-	} else {
-		seed_list.clone()
-	};
+		info!(
+			"Found known healthy peers to reconnect: {}",
+			found_peers.len()
+		);
 
-	if peer_addrs.is_empty() {
-		warn!("No seeds were retrieved.");
-	}
+		// if so, get their addresses, otherwise use our seeds
+		let peer_addrs = if found_peers.len() > 3 {
+			let mut peer_addrs = found_peers
+				.iter()
+				.map(|p| p.addr.clone())
+				.collect::<Vec<_>>();
 
-	// connect to this initial set of peer addresses (either seeds or from our local db).
-	let mut max_addresses = 0;
-	for addr in peer_addrs {
-		if !peers_deny.as_slice().contains(&addr) {
-			let _ = tx.send(addr);
-			max_addresses += 1;
-			if max_addresses > 20 {
-				break;
+			if let Some(seed_addr) = seed_list.choose(&mut thread_rng()) {
+				peer_addrs.push(seed_addr.clone());
+			}
+			peer_addrs
+		} else {
+			seed_list.clone()
+		};
+
+		if peer_addrs.is_empty() {
+			warn!("No seeds were retrieved.");
+		}
+
+		// connect to this initial set of peer addresses (either seeds or from our local db).
+		// Reverce order because we want first add the last seed peer
+		for addr in peer_addrs.iter().rev() {
+			if !peers_deny.as_slice().contains(&addr) {
+				if !peers.is_known(&addr) {
+					listen_q_addrs.push_back(addr.clone());
+					if listen_q_addrs.len() >= q_expected_size {
+						break;
+					}
+				}
 			}
 		}
 	}
@@ -396,53 +494,62 @@ fn connect_to_seeds_and_peers(
 fn listen_for_addrs(
 	peers: Arc<p2p::Peers>,
 	p2p: Arc<p2p::Server>,
-	rx: &mpsc::Receiver<PeerAddr>,
 	connecting_history: &mut HashMap<PeerAddr, DateTime<Utc>>,
 	use_tor_connection: bool,
 	connection_threads: &mut Vec<thread::JoinHandle<()>>,
-	listen_q_addrs: &mut Vec<PeerAddr>,
+	listen_q_addrs: &mut VecDeque<PeerAddr>,
 	seed_list: &Vec<PeerAddr>,
 ) {
-	// Pull everything currently on the queue off the queue.
-	// Does not block so addrs may be empty.
-	// We will take(max_peers) from this later but we want to drain the rx queue
-	// here to prevent it backing up.
-	// It is expected that peers are come with expected capabilites
-	{
-		let mut addrs: Vec<PeerAddr> = rx.try_iter().collect();
-		if listen_q_addrs.len() > PEER_MAX_INITIATE_CONNECTIONS * 5 {
-			listen_q_addrs.drain(0..listen_q_addrs.len() - PEER_MAX_INITIATE_CONNECTIONS * 5);
-		}
-		listen_q_addrs.append(&mut addrs);
-		if let Some(seed_adr) = seed_list.choose(&mut thread_rng()) {
-			listen_q_addrs.push(seed_adr.clone());
-		}
-	}
-
 	let now = Utc::now();
 	let connection_time_limit = now - Duration::seconds(PEER_RECONNECT_INTERVAL);
 	connecting_history.retain(|_, time| *time > connection_time_limit);
 
-	listen_q_addrs
-		.retain(|p| !(peers.is_known(p).unwrap_or(false) || connecting_history.contains_key(p)));
+	let mut seen = HashSet::new();
+	listen_q_addrs.retain(|p| {
+		seen.insert(p.clone()) && (!(peers.is_known(p) || connecting_history.contains_key(p)))
+	});
+
+	if listen_q_addrs.is_empty() {
+		if let Some(seed_adr) = seed_list.choose(&mut thread_rng()) {
+			match connecting_history.get(seed_adr) {
+				Some(time) => {
+					let seed_time_limit = now - Duration::seconds(SEED_RECONNECT_INTERVAL);
+					if *time < seed_time_limit {
+						listen_q_addrs.push_back(seed_adr.clone());
+					}
+				}
+				None => {
+					listen_q_addrs.push_back(seed_adr.clone());
+				}
+			}
+		}
+	}
 
 	connection_threads.retain(|h| !h.is_finished());
+
+	let q_start_len = listen_q_addrs.len();
 
 	while !listen_q_addrs.is_empty() {
 		if connection_threads.len() > PEER_MAX_INITIATE_CONNECTIONS {
 			break;
 		}
 
-		let addr = listen_q_addrs.pop().expect("listen_q_addrs is not empty");
+		let addr = match listen_q_addrs.pop_front() {
+			Some(a) => a,
+			None => continue,
+		};
 
-		// listen_q_addrs can have duplicated requests or already processed, so still need to dedup
-		if peers.is_known(&addr).unwrap_or(false) || connecting_history.contains_key(&addr) {
-			continue;
+		// Note, is_arti_healthy might wait for a long time it Arti is restarting. Foir this case it is totally fine
+		if use_tor_connection && !is_arti_healthy() {
+			// waiting for arti to restore it connection
+			info!("Waiting for Arti become online before continue with peers discovery...");
+			listen_q_addrs.push_front(addr);
+			break;
 		}
 
 		connecting_history.insert(addr.clone(), now);
 
-		if p2p.socks_port == 0 {
+		if !use_tor_connection {
 			match &addr {
 				Onion(_) => {
 					continue;
@@ -455,7 +562,7 @@ fn listen_for_addrs(
 		let peers_c = peers.clone();
 		let p2p_c = p2p.clone();
 		let thr = thread::Builder::new()
-			.name("peer_connect".to_string())
+			.name(format!("peer_connect_{}", addr))
 			.spawn(move || {
 				// if we don't have a socks port, and it's onion, don't set as defunct because
 				// we don't know.
@@ -503,20 +610,39 @@ fn listen_for_addrs(
 
 						let _ = peers_c.update_state(&addr_c, p2p::State::Healthy);
 					}
+					Err(mwc_p2p::Error::TorRestarting | mwc_p2p::Error::TorNotInitialized) => {
+						debug!("Trying connect when Tor is offline, skipping the attempt");
+					}
 					Err(e) => {
-						debug!("Connection to the peer {} was rejected, {}", addr_c, e);
-						let _ = peers_c.update_state(&addr_c, p2p::State::Defunct);
+						let error_str = e.to_string();
+						if error_str.contains("Invalid onion address") {
+							debug!("Cleaning up the invalid peer address, {}", addr_c);
+							let _ = peers_c.delete_peer(&addr_c);
+						} else {
+							debug!("Connection to the peer {} was rejected, {}", addr_c, e);
+							let _ = peers_c.update_state(&addr_c, p2p::State::Defunct);
+						}
 					}
 				}
-			})
-			.expect("failed to launch peer_connect thread");
-		connection_threads.push(thr);
+			});
+
+		match thr {
+			Ok(thr) => connection_threads.push(thr),
+			Err(e) => error!("failed to launch peer_connect thread, {}", e),
+		}
 	}
+
+	let q_finish_len = listen_q_addrs.len();
+	info!(
+		"Trying connect to another {} peers addresses. Q len: {}",
+		(q_start_len - q_finish_len),
+		q_finish_len
+	);
 }
 
-pub fn default_dns_seeds() -> Box<dyn Fn() -> Vec<PeerAddr> + Send> {
-	Box::new(|| {
-		let net_seeds = if global::is_floonet() {
+pub fn default_dns_seeds(context_id: u32) -> Box<dyn Fn() -> Vec<PeerAddr> + Send> {
+	Box::new(move || {
+		let net_seeds = if global::is_floonet(context_id) {
 			FLOONET_DNS_SEEDS
 		} else {
 			MAINNET_DNS_SEEDS
@@ -529,7 +655,7 @@ pub fn default_dns_seeds() -> Box<dyn Fn() -> Vec<PeerAddr> + Send> {
 						s.to_string()
 					} else {
 						s.to_string()
-							+ if global::is_floonet() {
+							+ if global::is_floonet(context_id) {
 								":13414"
 							} else {
 								":3414"

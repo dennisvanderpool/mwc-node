@@ -166,6 +166,7 @@ impl<'a> UTXOView<'a> {
 	/// that have not sufficiently matured.
 	pub fn verify_coinbase_maturity(
 		&self,
+		context_id: u32,
 		inputs: &Inputs,
 		height: u64,
 		batch: &Batch<'_>,
@@ -193,13 +194,13 @@ impl<'a> UTXOView<'a> {
 		if let Some(pos) = pos {
 			// If we have not yet reached 1440 blocks then
 			// we can fail immediately as coinbase cannot be mature.
-			if height < global::coinbase_maturity() {
+			if height < global::coinbase_maturity(context_id) {
 				return Err(Error::ImmatureCoinbase);
 			}
 
 			// Find the "cutoff" pos in the output MMR based on the
 			// header from 1,000 blocks ago.
-			let cutoff_height = height.saturating_sub(global::coinbase_maturity());
+			let cutoff_height = height.saturating_sub(global::coinbase_maturity(context_id));
 			let cutoff_header = self.get_header_by_height(cutoff_height, batch)?;
 			let cutoff_pos = cutoff_header.output_mmr_size;
 
@@ -215,7 +216,19 @@ impl<'a> UTXOView<'a> {
 
 	/// Get the header hash for the specified pos from the underlying MMR backend.
 	fn get_header_hash(&self, pos1: u64) -> Option<Hash> {
-		self.header_pmmr.get_data(pos1 - 1).map(|x| x.hash())
+		match self.header_pmmr.get_data(pos1 - 1) {
+			Some(header) => match header.hash() {
+				Ok(hash) => Some(hash),
+				Err(e) => {
+					error!(
+						"UTXOView::get_header_hash failed calculate header hash, {}",
+						e
+					);
+					None
+				}
+			},
+			None => None,
+		}
 	}
 
 	/// Get the header at the specified height based on the current state of the extension.

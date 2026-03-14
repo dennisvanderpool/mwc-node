@@ -15,6 +15,7 @@
 use mwc_chain as chain;
 use mwc_core as core;
 use mwc_util as util;
+use std::collections::HashSet;
 
 #[macro_use]
 extern crate log;
@@ -37,18 +38,21 @@ fn test_chain_validation() {
 	let src_root_dir = format!("/Users/mw/main_archive_aug27/chain_data");
 	info!("Read data from {}", src_root_dir);
 
-	global::set_global_chain_type(global::ChainTypes::Mainnet);
-	let genesis = genesis::genesis_main();
+	global::set_local_chain_type(global::ChainTypes::Mainnet);
+	global::set_local_nrd_enabled(false);
+	let genesis = genesis::genesis_main(0);
 
 	let dummy_adapter = Arc::new(NoopAdapter {});
 
 	// The original chain we're reading from
 	let src_chain = chain::Chain::init(
+		0,
 		src_root_dir.into(),
 		dummy_adapter.clone(),
 		genesis.clone(),
 		pow::verify_size,
 		false,
+		HashSet::new(),
 	)
 	.unwrap();
 
@@ -60,7 +64,7 @@ fn test_chain_validation() {
 			info!("Processing block {}", height);
 		}
 		let hdr = src_chain.get_header_by_height(height).unwrap();
-		let block = src_chain.get_block(&hdr.hash()).unwrap();
+		let block = src_chain.get_block(&hdr.hash().unwrap()).unwrap();
 		for kernel in &block.body.kernels {
 			let fee = match kernel.features {
 				KernelFeatures::Plain { fee } => fee.fee(),

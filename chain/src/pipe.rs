@@ -30,9 +30,9 @@ use crate::types::{CommitPos, Options, Tip};
 use mwc_core::consensus::HeaderDifficultyInfo;
 use mwc_core::core::Transaction;
 use mwc_util::secp::Secp256k1;
-use mwc_util::RwLock;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::iter::FromIterator;
+use std::sync::RwLock;
 
 /// Contextual information required to process a new block and either reject or
 /// accept it.
@@ -40,9 +40,7 @@ pub struct BlockContext<'a> {
 	/// The options
 	pub opts: Options,
 	/// The pow verifier to use when processing a block.
-	pub pow_verifier: fn(&BlockHeader) -> Result<(), pow::Error>,
-	/// Custom fn allowing arbitrary header validation rules (denylist) to be applied.
-	pub header_allowed: Box<dyn Fn(&BlockHeader) -> Result<(), Error>>,
+	pub pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
 	/// The active txhashset (rewindable MMRs) to use for block processing.
 	pub txhashset: &'a mut txhashset::TxHashSet,
 	/// The active header MMR handle.
@@ -52,17 +50,35 @@ pub struct BlockContext<'a> {
 }
 
 lazy_static! {
-	static ref INVALID_BLOCK_HASHES: RwLock<HashSet<Hash>> = RwLock::new(HashSet::new());
+	static ref INVALID_BLOCK_HASHES: RwLock<HashMap<u32, HashSet<Hash>>> =
+		RwLock::new(HashMap::new());
+}
+
+/// Release Context related data
+pub fn release_context_data(context_id: u32) {
+	INVALID_BLOCK_HASHES
+		.write()
+		.unwrap_or_else(|e| e.into_inner())
+		.remove(&context_id);
 }
 
 /// Setup the banned header hashes defined at the config.
-pub fn init_invalid_lock_hashes(hashed: &Option<Vec<String>>) -> Result<(), Error> {
-	if let Some(hs) = hashed.as_ref() {
-		let mut hashes = INVALID_BLOCK_HASHES.write();
-		for h in hs {
-			hashes.insert(Hash::from_hex(h).map_err(|e| {
-				Error::Other(format!("Unable to parse hash hex string {}, {}", h, e))
-			})?);
+pub fn init_invalid_block_hashes(context_id: u32, hashes: HashSet<Hash>) {
+	INVALID_BLOCK_HASHES
+		.write()
+		.unwrap_or_else(|e| e.into_inner())
+		.insert(context_id, hashes);
+}
+
+/// Validate the block hash, check if it is banned
+pub fn validate_header_hash(context_id: u32, hash: &Hash) -> Result<(), Error> {
+	let hashes = INVALID_BLOCK_HASHES
+		.read()
+		.unwrap_or_else(|e| e.into_inner());
+	if let Some(blocked_hashes) = hashes.get(&context_id) {
+		if blocked_hashes.contains(&hash) {
+			error!("Invalid header found: {}. Rejecting it!", hash);
+			return Err(Error::InvalidHash.into());
 		}
 	}
 	Ok(())
@@ -89,7 +105,9 @@ pub fn check_against_spent_output(
 	batch: &store::Batch<'_>,
 ) -> Result<(), Error> {
 	let output_commits = tx.outputs.iter().map(|output| output.identifier.commit);
-	let tip = batch.head().unwrap();
+	let tip = batch
+		.head()
+		.map_err(|e| Error::Other(format!("Unable to get a head from batch, {}", e)))?;
 	let fork_height = fork_point_height.unwrap_or(tip.height);
 	//convert the list of local branch bocks header hashes to a hash set for quick search
 	let empty_vec = Vec::new();
@@ -138,21 +156,19 @@ pub fn check_against_spent_output(
 
 // Validate only the proof of work in a block header.
 // Used to cheaply validate pow before checking if orphan or continuing block validation.
-fn validate_pow_only(header: &BlockHeader, ctx: &BlockContext<'_>) -> Result<(), Error> {
-	let hash = header.hash();
-	if INVALID_BLOCK_HASHES.read().contains(&hash) {
-		error!("Invalid header found: {}. Rejecting it!", hash);
-		return Err(Error::InvalidHash.into());
-	}
-
+fn validate_pow_only(
+	context_id: u32,
+	header: &BlockHeader,
+	ctx: &BlockContext<'_>,
+) -> Result<(), Error> {
 	if ctx.opts.contains(Options::SKIP_POW) {
 		// Some of our tests require this check to be skipped (we should revisit this).
 		return Ok(());
 	}
-	if !header.pow.is_primary() && !header.pow.is_secondary() {
+	if !header.pow.is_primary(context_id) && !header.pow.is_secondary() {
 		return Err(Error::LowEdgebits);
 	}
-	if (ctx.pow_verifier)(header).is_err() {
+	if (ctx.pow_verifier)(context_id, header).is_err() {
 		error!(
 			"pipe: error validating header with cuckoo edge_bits {}",
 			header.pow.edge_bits(),
@@ -166,16 +182,19 @@ fn validate_pow_only(header: &BlockHeader, ctx: &BlockContext<'_>) -> Result<(),
 /// place for the new block in the chain.
 /// Returns new head if chain head updated and the "fork point" rewound to when processing the new block.
 pub fn process_blocks_series(
+	context_id: u32,
 	blocks: &Vec<Block>,
 	ctx: &mut BlockContext<'_>,
 	cache_values: &mut VecDeque<HeaderDifficultyInfo>,
 	secp: &Secp256k1,
 ) -> Result<(Option<Tip>, BlockHeader), Error> {
 	debug_assert!(!blocks.is_empty());
-	let first_block = blocks.first().unwrap();
+	let first_block = blocks.first().ok_or(Error::Other(
+		"Invalid process_blocks_series param blocks - it is empty".into(),
+	))?;
 	debug!(
 		"pipe: process_blocks_series {} at {}, blocks in series: {}",
-		first_block.hash(),
+		first_block.hash().unwrap_or(Hash::default()),
 		first_block.header.height,
 		blocks.len()
 	);
@@ -185,14 +204,17 @@ pub fn process_blocks_series(
 		let b1 = &blocks[i - 1];
 		let b2 = &blocks[i];
 		if b1.header.height + 1 != b2.header.height
-			|| b1.hash() != b2.header.prev_hash
+			|| b1
+				.hash()
+				.map_err(|e| Error::Other(format!("Block hash calculation error, {}", e)))?
+				!= b2.header.prev_hash
 			|| b1.header.pow.total_difficulty >= b2.header.pow.total_difficulty
 		{
 			return Err(Error::InvalidBlocksSeries(format!(
 				"Headers: {} vs {}, hashes: {} vs {},  Difficulties: {} vs {}",
 				b1.header.height,
 				b2.header.height,
-				b1.hash(),
+				b1.hash().unwrap_or(Hash::default()),
 				b2.header.prev_hash,
 				b1.header.pow.total_difficulty,
 				b2.header.pow.total_difficulty
@@ -208,19 +230,27 @@ pub fn process_blocks_series(
 	check_known(&first_block.header, &head, ctx)?;
 
 	for b in blocks {
+		// Validate block for deny list, just in case
+		validate_header_hash(
+			context_id,
+			&b.header
+				.hash()
+				.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?,
+		)?;
+
 		// Quick pow validation. No point proceeding if this is invalid.
 		// We want to do this before we add the block to the orphan pool so we
 		// want to do this now and not later during header validation.
-		validate_pow_only(&b.header, ctx)?;
+		validate_pow_only(context_id, &b.header, ctx)?;
 
 		// Process the header for the block.
 		// Note: We still want to process the full block if we have seen this header before
 		// as we may have processed it "header first" and not yet processed the full block.
-		process_block_header(&b.header, ctx, cache_values)?;
+		process_block_header(context_id, &b.header, ctx, cache_values)?;
 
 		// Validate the block itself, make sure it is internally consistent.
 		// Use the verifier_cache for verifying rangeproofs and kernel signatures.
-		validate_block(b, ctx, secp)?;
+		validate_block(context_id, b, ctx, secp)?;
 	}
 
 	// Get previous header from the db.
@@ -231,10 +261,8 @@ pub fn process_blocks_series(
 	let header_pmmr = &mut ctx.header_pmmr;
 	let txhashset = &mut ctx.txhashset;
 	let batch = &mut ctx.batch;
-	let ctx_specific_validation = &ctx.header_allowed;
 	let fork_point = txhashset::extending(header_pmmr, txhashset, batch, |ext, batch| {
-		let fork_point_local_blocks =
-			rewind_and_apply_fork(&prev, ext, batch, ctx_specific_validation, secp)?;
+		let fork_point_local_blocks = rewind_and_apply_fork(context_id, &prev, ext, batch, secp)?;
 
 		let fork_point = fork_point_local_blocks.0;
 		let mut local_branch_blocks = fork_point_local_blocks.1;
@@ -246,7 +274,7 @@ pub fn process_blocks_series(
 			// This needs to be done within the context of a potentially
 			// rewound txhashset extension to reflect chain state prior
 			// to applying the new block.
-			verify_coinbase_maturity(b, ext, batch)?;
+			verify_coinbase_maturity(context_id, b, ext, batch)?;
 
 			// Validate the block against the UTXO set.
 			validate_utxo(b, ext, batch)?;
@@ -255,7 +283,7 @@ pub fn process_blocks_series(
 			// we can verify_kernel_sums across the full UTXO sum and full kernel sum
 			// accounting for inputs/outputs/kernels in this new block.
 			// We know there are no double-spends etc. if this verifies successfully.
-			verify_block_sums(b, batch, secp)?;
+			verify_block_sums(context_id, b, batch, secp)?;
 
 			// Apply the block to the txhashset state.
 			// Validate the txhashset roots and sizes against the block header.
@@ -271,7 +299,10 @@ pub fn process_blocks_series(
 				ext.extension.force_rollback();
 			}
 
-			local_branch_blocks.push(b.hash()); // appending processed block to the local branch
+			local_branch_blocks.push(
+				b.hash()
+					.map_err(|e| Error::Other(format!("Block hash calculation error, {}", e)))?,
+			); // appending processed block to the local branch
 		}
 
 		Ok(fork_point)
@@ -290,7 +321,9 @@ pub fn process_blocks_series(
 		update_body_tail(&first_block.header, &ctx.batch)?;
 	}
 
-	let last_block = blocks.last().unwrap();
+	let last_block = blocks.last().ok_or(Error::Other(
+		"process_blocks_series blocks are empty".into(),
+	))?;
 	let res = if has_more_work(&last_block.header, &head) {
 		let head = Tip::from_header(&last_block.header);
 		update_head(&head, &mut ctx.batch)?;
@@ -326,6 +359,7 @@ pub fn replay_attack_check(
 /// Will update header_head locally if this batch of headers increases total work.
 /// Returns the updated sync_head, which may be on a fork.
 pub fn process_block_headers(
+	context_id: u32,
 	headers: &[BlockHeader],
 	sync_head: Tip,
 	ctx: &mut BlockContext<'_>,
@@ -334,7 +368,9 @@ pub fn process_block_headers(
 	if headers.is_empty() {
 		return Ok(None);
 	}
-	let last_header = headers.last().expect("last header");
+	let last_header = headers.last().ok_or(Error::Other(
+		"process_block_headers internal error, headers param is empty".into(),
+	))?;
 
 	let head = ctx.batch.header_head()?;
 
@@ -342,15 +378,13 @@ pub fn process_block_headers(
 	// Note: This batch may be rolled back later if the MMR does not validate successfully.
 	// Note: This batch may later be committed even if the MMR itself is rollbacked.
 	for header in headers {
-		validate_header(header, ctx, cache_values)?;
+		validate_header(context_id, header, ctx, cache_values)?;
 		add_block_header(header, &ctx.batch)?;
 	}
 
-	let ctx_specific_validation = &ctx.header_allowed;
-
 	// Now apply this entire chunk of headers to the header MMR.
 	txhashset::header_extending(&mut ctx.header_pmmr, &mut ctx.batch, |ext, batch| {
-		rewind_and_apply_header_fork(&last_header, ext, batch, ctx_specific_validation)?;
+		rewind_and_apply_header_fork(context_id, &last_header, ext, batch)?;
 
 		// If previous sync_head is not on the "current" chain then
 		// these headers are on an alternative fork to sync_head.
@@ -379,6 +413,7 @@ pub fn process_block_headers(
 /// Note: In contrast to processing a full block we treat "already known" as success
 /// to allow processing to continue (for header itself).
 pub fn process_block_header(
+	context_id: u32,
 	header: &BlockHeader,
 	ctx: &mut BlockContext<'_>,
 	cache_values: &mut VecDeque<HeaderDifficultyInfo>,
@@ -400,21 +435,23 @@ pub fn process_block_header(
 	// then we can (re)accept this header and process the full block (or request it).
 	// This header is on a fork and we should still accept it as the fork may eventually win.
 	let header_head = ctx.batch.header_head()?;
-	if let Ok(existing) = ctx.batch.get_block_header(&header.hash()) {
+	if let Ok(existing) = ctx.batch.get_block_header(
+		&header
+			.hash()
+			.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?,
+	) {
 		if !has_more_work(&existing, &header_head) {
 			return Ok(());
 		}
 	}
 
 	// We want to validate this individual header before applying it to our header PMMR.
-	validate_header(header, ctx, cache_values)?;
-
-	let ctx_specific_validation = &ctx.header_allowed;
+	validate_header(context_id, header, ctx, cache_values)?;
 
 	// Apply the header to the header PMMR, making sure we put the extension in the correct state
 	// based on previous header first.
 	txhashset::header_extending(&mut ctx.header_pmmr, &mut ctx.batch, |ext, batch| {
-		rewind_and_apply_header_fork(&prev_header, ext, batch, ctx_specific_validation)?;
+		rewind_and_apply_header_fork(context_id, &prev_header, ext, batch)?;
 		ext.validate_root(header)?;
 		ext.apply_header(header)?;
 		if !has_more_work(&header, &header_head) {
@@ -436,7 +473,9 @@ pub fn process_block_header(
 /// Quick check to reject recently handled blocks.
 /// Checks against last_block_h and prev_block_h of the chain head.
 fn check_known_head(header: &BlockHeader, head: &Tip) -> Result<(), Error> {
-	let bh = header.hash();
+	let bh = header
+		.hash()
+		.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?;
 	if bh == head.last_block_h || bh == head.prev_block_h {
 		return Err(Error::Unfit("already known in head".to_string()));
 	}
@@ -449,7 +488,11 @@ fn check_known_store(
 	head: &Tip,
 	ctx: &BlockContext<'_>,
 ) -> Result<(), Error> {
-	match ctx.batch.block_exists(&header.hash()) {
+	match ctx.batch.block_exists(
+		&header
+			.hash()
+			.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?,
+	) {
 		Ok(true) => {
 			if header.height < head.height.saturating_sub(50) {
 				// TODO - we flag this as an "abusive peer" but only in the case
@@ -475,60 +518,22 @@ fn prev_header_store(header: &BlockHeader, batch: &store::Batch<'_>) -> Result<B
 	Ok(prev)
 }
 
-fn check_bad_header(header: &BlockHeader) -> Result<(), Error> {
-	let bad_hashes = [Hash::from_hex(
-		"00020440a401086e57e1b7a92ebb0277c7f7fd47a38269ecc6789c2a80333725",
-	)?];
-	if bad_hashes.contains(&header.hash()) {
-		Err(Error::Block(block::Error::Other(
-			"explicit bad header".into(),
-		)))
-	} else {
-		Ok(())
-	}
-}
-
-/// Apply any "header_invalidated" (aka denylist) rules provided as part of the context.
-fn validate_header_ctx(header: &BlockHeader, ctx: &BlockContext<'_>) -> Result<(), Error> {
-	// Apply any custom header validation rules via the context.
-	(ctx.header_allowed)(header)
-}
-
-/// Validate header against an explicit "denylist" of header hashes.
-/// Returns a "Block" error which is "bad_data" and will result in peer being banned.
-pub fn validate_header_denylist(header: &BlockHeader, denylist: &[Hash]) -> Result<(), Error> {
-	if denylist.is_empty() {
-		return Ok(());
-	}
-
-	// Assume our denylist is a manageable size for now.
-	// Log it here to occasionally remind us.
-	debug!(
-		"validate_header_denylist: {} at {}, denylist: {:?}",
-		header.hash(),
-		header.height,
-		denylist
-	);
-
-	if denylist.contains(&header.hash()) {
-		return Err(Error::Block(block::Error::Other(
-			"header hash denied".into(),
-		)));
-	} else {
-		return Ok(());
-	}
-}
-
 /// First level of block validation that only needs to act on the block header
 /// to make it as cheap as possible. The different validations are also
 /// arranged by order of cost to have as little DoS surface as possible.
 fn validate_header(
+	context_id: u32,
 	header: &BlockHeader,
 	ctx: &BlockContext<'_>,
 	cache_values: &mut VecDeque<HeaderDifficultyInfo>,
 ) -> Result<(), Error> {
 	// Apply any ctx specific header validation (denylist) rules.
-	validate_header_ctx(header, ctx)?;
+	validate_header_hash(
+		context_id,
+		&header
+			.hash()
+			.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?,
+	)?;
 
 	// First I/O cost, delayed as late as possible.
 	let prev = prev_header_store(header, &ctx.batch)?;
@@ -539,7 +544,7 @@ fn validate_header(
 	}
 
 	// This header must have a valid header version for its height.
-	if !consensus::valid_header_version(header.height, header.version) {
+	if !consensus::valid_header_version(context_id, header.height, header.version) {
 		return Err(Error::InvalidBlockVersion(header.version));
 	}
 
@@ -548,9 +553,6 @@ fn validate_header(
 		// time progression
 		return Err(Error::InvalidBlockTime);
 	}
-
-	// Check the header hash against a list of known bad headers.
-	check_bad_header(header)?;
 
 	// We can determine output and kernel counts for this block based on mmr sizes from previous header.
 	// Assume 0 inputs and estimate a lower bound on the full block weight.
@@ -568,7 +570,7 @@ fn validate_header(
 
 	// Block header is invalid (and block is invalid) if this lower bound is too heavy for a full block.
 	let weight = Transaction::weight_for_size(0, num_outputs, num_kernels);
-	if weight > global::max_block_weight() {
+	if weight > global::max_block_weight(context_id) {
 		return Err(Error::Block(block::Error::TooHeavy));
 	}
 
@@ -581,7 +583,7 @@ fn validate_header(
 	if !ctx.opts.contains(Options::SKIP_POW) {
 		// Quick check of this header in isolation. No point proceeding if this fails.
 		// We can do this without needing to iterate over previous headers.
-		validate_pow_only(header, ctx)?;
+		validate_pow_only(context_id, header, ctx)?;
 
 		if header.total_difficulty() <= prev.total_difficulty() {
 			return Err(Error::DifficultyTooLow);
@@ -589,15 +591,20 @@ fn validate_header(
 
 		let target_difficulty = header.total_difficulty() - prev.total_difficulty();
 
-		if header.pow.to_difficulty(header.height) < target_difficulty {
+		if header.pow.to_difficulty(context_id, header.height)? < target_difficulty {
 			return Err(Error::DifficultyTooLow);
 		}
 
 		// explicit check to ensure total_difficulty has increased by exactly
 		// the _network_ difficulty of the previous block
 		// (during testnet1 we use _block_ difficulty here)
-		let diff_iter = store::DifficultyIter::from_batch(prev.hash(), &ctx.batch);
-		let next_header_info = consensus::next_difficulty(header.height, diff_iter, cache_values);
+		let diff_iter = store::DifficultyIter::from_batch(
+			prev.hash()
+				.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?,
+			&ctx.batch,
+		);
+		let next_header_info =
+			consensus::next_difficulty(context_id, header.height, diff_iter, cache_values);
 		if target_difficulty != next_header_info.difficulty {
 			info!(
 				"validate_header: header target difficulty {} != {}",
@@ -620,19 +627,21 @@ fn validate_header(
 }
 
 fn validate_block(
+	context_id: u32,
 	block: &Block,
 	ctx: &mut BlockContext<'_>,
 	secp: &Secp256k1,
 ) -> Result<(), Error> {
 	let prev = ctx.batch.get_previous_header(&block.header)?;
 	block
-		.validate(&prev.total_kernel_offset, secp)
+		.validate(context_id, &prev.total_kernel_offset, secp)
 		.map_err(|e| Error::Block(e))?;
 	Ok(())
 }
 
 /// Verify the block is not spending coinbase outputs before they have sufficiently matured.
 fn verify_coinbase_maturity(
+	context_id: u32,
 	block: &Block,
 	ext: &txhashset::ExtensionPair<'_>,
 	batch: &store::Batch<'_>,
@@ -641,19 +650,24 @@ fn verify_coinbase_maturity(
 	let header_extension = &ext.header_extension;
 	extension
 		.utxo_view(header_extension)
-		.verify_coinbase_maturity(&block.inputs(), block.header.height, batch)
+		.verify_coinbase_maturity(context_id, &block.inputs(), block.header.height, batch)
 }
 
 /// Verify kernel sums across the full utxo and kernel sets based on block_sums
 /// of previous block accounting for the inputs|outputs|kernels of the new block.
 /// Saves the new block_sums to the db via the current batch if successful.
-fn verify_block_sums(b: &Block, batch: &store::Batch<'_>, secp: &Secp256k1) -> Result<(), Error> {
+fn verify_block_sums(
+	context_id: u32,
+	b: &Block,
+	batch: &store::Batch<'_>,
+	secp: &Secp256k1,
+) -> Result<(), Error> {
 	// Retrieve the block_sums for the previous block.
 	let block_sums = batch.get_block_sums(&b.header.prev_hash)?;
 
 	// Overage is based purely on the new block.
 	// Previous block_sums have taken all previous overage into account.
-	let overage = b.header.overage();
+	let overage = b.header.overage(context_id);
 
 	// Offset on the other hand is the total kernel offset from the new block.
 	let offset = b.header.total_kernel_offset();
@@ -663,7 +677,8 @@ fn verify_block_sums(b: &Block, batch: &store::Batch<'_>, secp: &Secp256k1) -> R
 		(block_sums, b as &dyn Committed).verify_kernel_sums(overage, offset, secp)?;
 
 	batch.save_block_sums(
-		&b.hash(),
+		&b.hash()
+			.map_err(|e| Error::Other(format!("Block hash calculation error, {}", e)))?,
 		BlockSums {
 			utxo_sum,
 			kernel_sum,
@@ -700,7 +715,11 @@ fn update_body_tail(bh: &BlockHeader, batch: &store::Batch<'_>) -> Result<(), Er
 	batch
 		.save_body_tail(&tip)
 		.map_err(|e| Error::StoreErr(e, "pipe save body tail".to_owned()))?;
-	debug!("body tail {} @ {}", bh.hash(), bh.height);
+	debug!(
+		"body tail {} @ {}",
+		bh.hash().unwrap_or(Hash::default()),
+		bh.height
+	);
 	Ok(())
 }
 
@@ -742,15 +761,19 @@ fn has_more_work(header: &BlockHeader, head: &Tip) -> bool {
 
 /// Rewind the header chain and reapply headers on a fork.
 pub fn rewind_and_apply_header_fork(
+	context_id: u32,
 	header: &BlockHeader,
 	ext: &mut txhashset::HeaderExtension<'_>,
 	batch: &store::Batch<'_>,
-	ctx_specific_validation: &dyn Fn(&BlockHeader) -> Result<(), Error>,
 ) -> Result<(), Error> {
 	let mut fork_hashes = vec![];
 	let mut current = header.clone();
 	while current.height > 0 && !ext.is_on_current_chain(&current, batch)? {
-		fork_hashes.push(current.hash());
+		fork_hashes.push(
+			current
+				.hash()
+				.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?,
+		);
 		current = batch.get_previous_header(&current)?;
 	}
 	fork_hashes.reverse();
@@ -760,6 +783,17 @@ pub fn rewind_and_apply_header_fork(
 	// Rewind the txhashset state back to the block where we forked from the most work chain.
 	ext.rewind(&forked_header)?;
 
+	let invalid_block_hashes = {
+		let invalid_hashes = INVALID_BLOCK_HASHES
+			.read()
+			.unwrap_or_else(|e| e.into_inner());
+		if let Some(blocked_hashes) = invalid_hashes.get(&context_id) {
+			blocked_hashes.clone()
+		} else {
+			HashSet::new()
+		}
+	};
+
 	// Re-apply all headers on this fork.
 	for h in fork_hashes {
 		let header = batch
@@ -768,7 +802,14 @@ pub fn rewind_and_apply_header_fork(
 
 		// Re-validate every header being re-applied.
 		// This makes it possible to check all header hashes against the ctx specific "denylist".
-		(ctx_specific_validation)(&header)?;
+		let header_hash = header
+			.hash()
+			.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?;
+		if invalid_block_hashes.contains(&header_hash) {
+			return Err(Error::Block(block::Error::Other(
+				"header hash denied".into(),
+			)));
+		}
 
 		ext.validate_root(&header)?;
 		ext.apply_header(&header)?;
@@ -783,17 +824,17 @@ pub fn rewind_and_apply_header_fork(
 /// the expected state.
 /// Returns the "fork point" that we rewound to.
 pub fn rewind_and_apply_fork(
+	context_id: u32,
 	header: &BlockHeader,
 	ext: &mut txhashset::ExtensionPair<'_>,
 	batch: &store::Batch<'_>,
-	ctx_specific_validation: &dyn Fn(&BlockHeader) -> Result<(), Error>,
 	secp: &Secp256k1,
 ) -> Result<(BlockHeader, Vec<Hash>), Error> {
 	let extension = &mut ext.extension;
 	let header_extension = &mut ext.header_extension;
 
 	// Prepare the header MMR.
-	rewind_and_apply_header_fork(header, header_extension, batch, ctx_specific_validation)?;
+	rewind_and_apply_header_fork(context_id, header, header_extension, batch)?;
 
 	// Rewind the txhashset extension back to common ancestor based on header MMR.
 	let mut current = batch.head_header()?;
@@ -808,7 +849,11 @@ pub fn rewind_and_apply_fork(
 	let mut fork_hashes = vec![];
 	let mut current = header.clone();
 	while current.height > fork_point.height {
-		fork_hashes.push(current.hash());
+		fork_hashes.push(
+			current
+				.hash()
+				.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?,
+		);
 		current = batch.get_previous_header(&current)?;
 	}
 	fork_hashes.reverse();
@@ -823,11 +868,11 @@ pub fn rewind_and_apply_fork(
 		};
 
 		// Re-verify coinbase maturity along this fork.
-		verify_coinbase_maturity(&fb, ext, batch)?;
+		verify_coinbase_maturity(context_id, &fb, ext, batch)?;
 		// Validate the block against the UTXO set.
 		validate_utxo(&fb, ext, batch)?;
 		// Re-verify block_sums to set the block_sums up on this fork correctly.
-		verify_block_sums(&fb, batch, secp)?;
+		verify_block_sums(context_id, &fb, batch, secp)?;
 		// Re-apply the blocks.
 		apply_block_to_txhashset(&fb, ext, batch)?;
 	}

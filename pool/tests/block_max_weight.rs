@@ -29,6 +29,7 @@ use std::sync::Arc;
 fn test_block_building_max_weight() {
 	util::init_test_logger();
 	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(false);
 	global::set_local_accept_fee_base(1);
 
 	let keychain: ExtKeychain = Keychain::from_random_seed(false).unwrap();
@@ -119,7 +120,9 @@ fn test_block_building_max_weight() {
 	);
 
 	add_block(&chain, &txs, &keychain);
-	let block = chain.get_block(&chain.head().unwrap().hash()).unwrap();
+	let block = chain
+		.get_block(&chain.head().unwrap().hash().unwrap())
+		.unwrap();
 
 	// Check contents of the block itself (including coinbase reward).
 	assert_eq!(block.inputs().len(), 3);

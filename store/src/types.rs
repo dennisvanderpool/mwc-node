@@ -83,12 +83,13 @@ where
 		path: P,
 		size_info: SizeInfo,
 		version: ProtocolVersion,
+		context_id: u32,
 	) -> io::Result<DataFile<T>>
 	where
 		P: AsRef<Path> + Debug,
 	{
 		Ok(DataFile {
-			file: AppendOnlyFile::open(path, size_info, version)?,
+			file: AppendOnlyFile::open(path, size_info, version, context_id)?,
 		})
 	}
 
@@ -181,6 +182,7 @@ pub struct AppendOnlyFile<T> {
 	file: Option<File>,
 	size_info: SizeInfo,
 	version: ProtocolVersion,
+	context_id: u32,
 	mmap: Option<memmap::Mmap>,
 
 	// Buffer of unsync'd bytes. These bytes will be appended to the file when flushed.
@@ -210,6 +212,7 @@ where
 		path: P,
 		size_info: SizeInfo,
 		version: ProtocolVersion,
+		context_id: u32,
 	) -> io::Result<AppendOnlyFile<T>>
 	where
 		P: AsRef<Path> + Debug,
@@ -219,6 +222,7 @@ where
 			path: path.as_ref().to_path_buf(),
 			size_info,
 			version,
+			context_id,
 			mmap: None,
 			buffer: vec![],
 			buffer_start_pos: 0,
@@ -252,21 +256,20 @@ where
 			size_file.init()?;
 		}
 
-		self.file = Some(
-			OpenOptions::new()
-				.read(true)
-				.append(true)
-				.create(true)
-				.open(self.path.clone())?,
-		);
+		let file: File = OpenOptions::new()
+			.read(true)
+			.append(true)
+			.create(true)
+			.open(self.path.clone())?;
 
 		// If we have a non-empty file then mmap it.
 		if self.size()? == 0 {
 			self.buffer_start_pos = 0;
 		} else {
-			self.mmap = Some(unsafe { memmap::Mmap::map(&self.file.as_ref().unwrap())? });
+			self.mmap = Some(unsafe { memmap::Mmap::map(&file)? });
 			self.buffer_start_pos = self.size_in_elmts()?;
 		}
+		self.file = Some(file);
 
 		Ok(())
 	}
@@ -383,28 +386,27 @@ where
 			}
 		}
 
-		{
-			let file = OpenOptions::new()
-				.read(true)
-				.create(true)
-				.append(true)
-				.open(&self.path)?;
-			self.file = Some(file);
-			self.buffer_start_pos_bak = 0;
-		}
+		let mut file = OpenOptions::new()
+			.read(true)
+			.create(true)
+			.append(true)
+			.open(&self.path)?;
+		self.buffer_start_pos_bak = 0;
 
-		self.file.as_mut().unwrap().write_all(&self.buffer[..])?;
-		self.file.as_mut().unwrap().sync_all()?;
+		file.write_all(&self.buffer[..])?;
+		file.sync_all()?;
 
 		self.buffer.clear();
 		self.buffer_start_pos = self.size_in_elmts()?;
 
 		// Note: file must be non-empty to memory map it
-		if self.file.as_ref().unwrap().metadata()?.len() == 0 {
+		if file.metadata()?.len() == 0 {
 			self.mmap = None;
 		} else {
-			self.mmap = Some(unsafe { memmap::Mmap::map(&self.file.as_ref().unwrap())? });
+			self.mmap = Some(unsafe { memmap::Mmap::map(&file)? });
 		}
+
+		self.file = Some(file);
 
 		Ok(())
 	}
@@ -445,14 +447,18 @@ where
 
 	fn read_as_elmt(&self, pos: u64) -> io::Result<T> {
 		let data = self.read(pos)?;
-		ser::deserialize(&mut &data[..], self.version, DeserializationMode::default()).map_err(
-			|e| {
-				io::Error::new(
-					io::ErrorKind::Other,
-					format!("Fail to deserialize data, {}", e),
-				)
-			},
+		ser::deserialize(
+			&mut &data[..],
+			self.version,
+			self.context_id,
+			DeserializationMode::default(),
 		)
+		.map_err(|e| {
+			io::Error::new(
+				io::ErrorKind::Other,
+				format!("Fail to deserialize data, {}", e),
+			)
+		})
 	}
 
 	// Read length bytes starting at offset from the buffer.
@@ -507,7 +513,8 @@ where
 	pub fn write_tmp_pruned(&self, prune_pos: &[u64]) -> io::Result<()> {
 		let reader = File::open(&self.path)?;
 		let mut buf_reader = BufReader::new(reader);
-		let mut streaming_reader = StreamingReader::new(&mut buf_reader, self.version);
+		let mut streaming_reader =
+			StreamingReader::new(&mut buf_reader, self.version, self.context_id);
 
 		let mut buf_writer = BufWriter::new(File::create(&self.tmp_path())?);
 		let mut bin_writer = BinWriter::new(&mut buf_writer, self.version);
@@ -562,7 +569,8 @@ where
 			{
 				let reader = File::open(&self.path)?;
 				let mut buf_reader = BufReader::new(reader);
-				let mut streaming_reader = StreamingReader::new(&mut buf_reader, self.version);
+				let mut streaming_reader =
+					StreamingReader::new(&mut buf_reader, self.version, self.context_id);
 
 				let mut buf_writer = BufWriter::new(File::create(&tmp_path)?);
 				let mut bin_writer = BinWriter::new(&mut buf_writer, self.version);

@@ -18,16 +18,16 @@
 use futures::channel::{mpsc, oneshot};
 use futures::pin_mut;
 use futures::{SinkExt, StreamExt, TryStreamExt};
-use tokio::net::TcpListener;
-use tokio::runtime::Runtime;
-use tokio_util::codec::{Framed, LinesCodec};
+use mwc_util::tokio::io::AsyncWriteExt;
+use mwc_util::tokio::net::TcpListener;
+use mwc_util::tokio_util::codec::{Framed, LinesCodec};
 
-use crate::util::RwLock;
 use chrono::prelude::Utc;
 use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::time::Duration;
 use std::{cmp, thread};
 
@@ -45,8 +45,11 @@ use crate::mining::mine_block;
 use crate::util;
 use crate::util::ToHex;
 use crate::ServerTxPool;
+use mwc_api::client::HttpClient;
+use mwc_core::core::hash::Hash;
+use mwc_util::tokio::sync::Mutex;
+use mwc_util::{global_runtime, run_global_async_block, StopState};
 use std::cmp::min;
-
 // ----------------------------------------
 // http://www.jsonrpc.org/specification
 // RPC Methods
@@ -84,10 +87,10 @@ struct RpcError {
 }
 
 impl RpcError {
-	pub fn internal_error() -> Self {
+	pub fn internal_error(err: &str) -> Self {
 		RpcError {
 			code: 32603,
-			message: "Internal error".to_owned(),
+			message: format!("Internal error: {}", err),
 		}
 	}
 	pub fn node_is_syncing() -> Self {
@@ -140,7 +143,7 @@ where
 {
 	fn from(e: T) -> Self {
 		error!("Received unhandled error: {}", e);
-		RpcError::internal_error()
+		RpcError::internal_error(&format!("Received unhandled error: {}", e))
 	}
 }
 
@@ -190,8 +193,8 @@ struct State {
 }
 
 impl State {
-	pub fn new(minimum_share_difficulty: u64) -> Self {
-		let blocks = vec![Block::default()];
+	pub fn new(context_id: u32, minimum_share_difficulty: u64) -> Self {
+		let blocks = vec![Block::default(context_id)];
 		State {
 			current_block_versions: blocks,
 			current_key_id: None,
@@ -205,6 +208,7 @@ struct Handler {
 	id: String,
 	workers: Arc<WorkersList>,
 	sync_state: Arc<SyncState>,
+	stop_state: Arc<StopState>,
 	chain: Arc<chain::Chain>,
 	current_state: Arc<RwLock<State>>,
 	ip_pool: Arc<connections::StratumIpPool>,
@@ -223,8 +227,10 @@ impl Handler {
 			id: stratum.id.clone(),
 			workers: Arc::new(WorkersList::new(stratum.stratum_stats.clone())),
 			sync_state: stratum.sync_state.clone(),
+			stop_state: stratum.stop_state.clone(),
 			chain: stratum.chain.clone(),
 			current_state: Arc::new(RwLock::new(State::new(
+				stratum.get_context_id(),
 				stratum.config.minimum_share_difficulty,
 			))),
 			ip_pool: stratum.ip_pool.clone(),
@@ -264,7 +270,10 @@ impl Handler {
 					}
 				};
 				if let Ok((_, true)) = res {
-					self.current_state.write().current_key_id = None;
+					self.current_state
+						.write()
+						.unwrap_or_else(|e| e.into_inner())
+						.current_key_id = None;
 				}
 				res.map(|(v, _)| v)
 			}
@@ -323,17 +332,21 @@ impl Handler {
 		let stats = self
 			.workers
 			.get_stats(worker_id)
-			.ok_or(RpcError::internal_error())?;
+			.ok_or(RpcError::internal_error("Unknown worker"))?;
+
+		let height = self
+			.current_state
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.current_block_versions
+			.last()
+			.ok_or(RpcError::internal_error("No blocks in task buffer"))?
+			.header
+			.height;
+
 		let status = WorkerStatus {
 			id: stats.id.clone(),
-			height: self
-				.current_state
-				.read()
-				.current_block_versions
-				.last()
-				.unwrap()
-				.header
-				.height,
+			height,
 			difficulty: stats.pow_difficulty,
 			accepted: stats.num_accepted,
 			rejected: stats.num_rejected,
@@ -345,7 +358,7 @@ impl Handler {
 	// Handle GETJOBTEMPLATE message
 	fn handle_getjobtemplate(&self) -> Result<Value, RpcError> {
 		// Build a JobTemplate from a BlockHeader and return JSON
-		let job_template = self.build_block_template();
+		let job_template = self.build_block_template()?;
 		let response = serde_json::to_value(&job_template).unwrap_or(Value::Null);
 		debug!(
 			"(Server ID: {}) sending block {} with id {} to single worker",
@@ -355,12 +368,17 @@ impl Handler {
 	}
 
 	// Build and return a JobTemplate for mining the current block
-	fn build_block_template(&self) -> JobTemplate {
+	fn build_block_template(&self) -> Result<JobTemplate, RpcError> {
 		let (bh, job_id, difficulty) = {
-			let state = self.current_state.read();
+			let state = self.current_state.read().unwrap_or_else(|e| e.into_inner());
 
 			(
-				state.current_block_versions.last().unwrap().header.clone(),
+				state
+					.current_block_versions
+					.last()
+					.ok_or(RpcError::internal_error("Empty block task buffer"))?
+					.header
+					.clone(),
 				state.current_block_versions.len() - 1,
 				state.minimum_share_difficulty,
 			)
@@ -370,8 +388,12 @@ impl Handler {
 		let mut header_buf = vec![];
 		{
 			let mut writer = ser::BinWriter::default(&mut header_buf);
-			bh.write_pre_pow(&mut writer).unwrap();
-			bh.pow.write_pre_pow(&mut writer).unwrap();
+			bh.write_pre_pow(&mut writer).map_err(|e| {
+				RpcError::internal_error(&format!("Unable write into buffer, {}", e))
+			})?;
+			bh.pow.write_pre_pow(&mut writer).map_err(|e| {
+				RpcError::internal_error(&format!("Unable write into buffer, {}", e))
+			})?;
 		}
 		let pre_pow = util::to_hex(&header_buf);
 		let job_template = JobTemplate {
@@ -380,7 +402,7 @@ impl Handler {
 			difficulty,
 			pre_pow,
 		};
-		return job_template;
+		return Ok(job_template);
 	}
 	// Handle SUBMIT message
 	// params contains a solved block header
@@ -396,14 +418,19 @@ impl Handler {
 		let params: SubmitParams = parse_params(params)?;
 
 		let (b, header_height, minimum_share_difficulty, current_difficulty) = {
-			let state = self.current_state.read();
+			let state = self.current_state.read().unwrap_or_else(|e| e.into_inner());
 
 			(
 				state
 					.current_block_versions
 					.get(params.job_id as usize)
 					.map(|b| b.clone()),
-				state.current_block_versions.last().unwrap().header.height,
+				state
+					.current_block_versions
+					.last()
+					.ok_or(RpcError::internal_error("Empty block task buffer"))?
+					.header
+					.height,
 				state.minimum_share_difficulty,
 				state.current_difficulty,
 			)
@@ -424,17 +451,19 @@ impl Handler {
 		let unscaled_share_difficulty: u64;
 		let mut share_is_block = false;
 
-		let mut b: Block = b.unwrap().clone();
+		let mut b: Block = b
+			.ok_or(RpcError::internal_error("Unable to build a block"))?
+			.clone();
 		// Reconstruct the blocks header with this nonce and pow added
 		b.header.pow.proof.edge_bits = params.edge_bits as u8;
 		b.header.pow.nonce = params.nonce;
 		b.header.pow.proof.nonces = params.pow;
 
-		if !b.header.pow.is_primary() && !b.header.pow.is_secondary() {
+		if !b.header.pow.is_primary(self.chain.get_context_id()) && !b.header.pow.is_secondary() {
 			// Return error status
 			error!(
 				"(Server ID: {}) Failed to validate solution at height {}, hash {}, edge_bits {}, nonce {}, job_id {}: cuckoo size too small",
-				self.id, params.height, b.hash(), params.edge_bits, params.nonce, params.job_id,
+				self.id, params.height, b.hash().unwrap_or(Hash::default()), params.edge_bits, params.nonce, params.job_id,
 			);
 			self.workers
 				.update_stats(worker_id, |worker_stats| worker_stats.num_rejected += 1);
@@ -442,8 +471,12 @@ impl Handler {
 		}
 
 		// Get share difficulty values
-		scaled_share_difficulty = b.header.pow.to_difficulty(b.header.height).to_num();
-		unscaled_share_difficulty = b.header.pow.to_unscaled_difficulty().to_num();
+		scaled_share_difficulty = b
+			.header
+			.pow
+			.to_difficulty(self.chain.get_context_id(), b.header.height)?
+			.to_num();
+		unscaled_share_difficulty = b.header.pow.to_unscaled_difficulty()?.to_num();
 		// Note:  state.minimum_share_difficulty is unscaled
 		//        state.current_difficulty is scaled
 		// If the difficulty is too low its an error
@@ -451,7 +484,7 @@ impl Handler {
 			// Return error status
 			error!(
 				"(Server ID: {}) Share at height {}, hash {}, edge_bits {}, nonce {}, job_id {} rejected due to low difficulty: {}/{}",
-				self.id, params.height, b.hash(), params.edge_bits, params.nonce, params.job_id, unscaled_share_difficulty, minimum_share_difficulty,
+				self.id, params.height, b.hash().unwrap_or(Hash::default()), params.edge_bits, params.nonce, params.job_id, unscaled_share_difficulty, minimum_share_difficulty,
 			);
 			self.workers
 				.update_stats(worker_id, |worker_stats| worker_stats.num_rejected += 1);
@@ -468,7 +501,7 @@ impl Handler {
 					"(Server ID: {}) Failed to validate solution at height {}, hash {}, edge_bits {}, nonce {}, job_id {}, {}",
 					self.id,
 					params.height,
-					b.hash(),
+					b.hash().unwrap_or(Hash::default()),
 					params.edge_bits,
 					params.nonce,
 					params.job_id,
@@ -486,25 +519,28 @@ impl Handler {
 			let stats = self
 				.workers
 				.get_stats(worker_id)
-				.ok_or(RpcError::internal_error())?;
+				.ok_or(RpcError::internal_error(&format!(
+					"Unknown worker with id {}",
+					worker_id
+				)))?;
 			warn!(
 				"(Server ID: {}) Solution Found for block {}, hash {} - Yay!!! Worker ID: {}, blocks found: {}, shares: {}",
 				self.id, params.height,
-				b.hash(),
+				b.hash().unwrap_or(Hash::default()),
 				stats.id,
 				stats.num_blocks_found,
 				stats.num_accepted,
 			);
 		} else {
 			// Do some validation but dont submit
-			let res = pow::verify_size(&b.header);
+			let res = pow::verify_size(self.chain.get_context_id(), &b.header);
 			if res.is_err() {
 				// Return error status
 				error!(
 					"(Server ID: {}) Failed to validate share at height {}, hash {}, edge_bits {}, nonce {}, job_id {}. {:?}",
 					self.id,
 					params.height,
-					b.hash(),
+					b.hash().unwrap_or(Hash::default()),
 					params.edge_bits,
 					b.header.pow.nonce,
 					params.job_id,
@@ -527,7 +563,7 @@ impl Handler {
 				"(Server ID: {}) Got share at height {}, hash {}, edge_bits {}, nonce {}, job_id {}, difficulty {}/{}, submitted by {}",
 				self.id,
 				b.header.height,
-				b.hash(),
+				b.hash().unwrap_or(Hash::default()),
 				b.header.pow.proof.edge_bits,
 				b.header.pow.nonce,
 				params.job_id,
@@ -540,7 +576,7 @@ impl Handler {
 		self.workers
 			.update_stats(worker_id, |worker_stats| worker_stats.num_accepted += 1);
 		let submit_response = if share_is_block {
-			format!("blockfound - {}", b.hash().to_hex())
+			format!("blockfound - {}", b.hash()?.to_hex())
 		} else {
 			"ok".to_string()
 		};
@@ -550,10 +586,10 @@ impl Handler {
 		));
 	} // handle submit a solution
 
-	fn broadcast_job(&self) {
+	fn broadcast_job(&self) -> Result<(), RpcError> {
 		debug!("broadcast job");
 		// Package new block into RpcRequest
-		let job_template = self.build_block_template();
+		let job_template = self.build_block_template()?;
 		let job_template_json = serde_json::to_string(&job_template).unwrap_or("{}".to_string());
 		// Issue #1159 - use a serde_json Value type to avoid extra quoting
 		let job_template_value: Value =
@@ -570,12 +606,16 @@ impl Handler {
 			self.id, job_template.height, job_template.job_id,
 		);
 		self.workers.broadcast(job_request_json);
+		Ok(())
 	}
 
-	pub fn run(&self, config: &StratumServerConfig, tx_pool: &ServerTxPool) {
+	pub fn run(&self, config: &StratumServerConfig, tx_pool: &ServerTxPool) -> Result<(), String> {
 		debug!("Run main loop");
 		let mut deadline: i64 = 0;
-		let mut head = self.chain.head().unwrap();
+		let mut head = self
+			.chain
+			.head()
+			.map_err(|e| format!("Unable to get a head, {}", e))?;
 		let mut current_hash = head.prev_block_h;
 
 		let worker_checking_period = if self.config.worker_login_timeout_ms <= 0 {
@@ -587,10 +627,19 @@ impl Handler {
 		let mut next_worker_checking = Utc::now().timestamp_millis() + worker_checking_period;
 		let mut next_ip_pool_checking =
 			Utc::now().timestamp_millis() + self.config.ip_pool_ban_history_s * 1000 / 10;
+		let mining_wallet_client =
+			HttpClient::new(self.chain.get_context_id(), Duration::from_secs(5), None);
 
 		loop {
+			if self.stop_state.is_stopped() {
+				break;
+			}
+
 			// get the latest chain state
-			head = self.chain.head().unwrap();
+			head = self
+				.chain
+				.head()
+				.map_err(|e| format!("Unable to get a head, {}", e))?;
 			let latest_hash = head.last_block_h;
 
 			// Build a new block if there is at least one worker and
@@ -608,15 +657,30 @@ impl Handler {
 					let clear_blocks = current_hash != latest_hash;
 
 					// Build the new block (version)
-					let (new_block, block_fees) = mine_block::get_block(
+					let (new_block, block_fees) = match mine_block::get_block(
 						&self.chain,
 						tx_pool,
-						self.current_state.read().current_key_id.clone(),
+						self.current_state
+							.read()
+							.unwrap_or_else(|e| e.into_inner())
+							.current_key_id
+							.clone(),
 						wallet_listener_url,
-					);
+						&mining_wallet_client,
+						&self.stop_state,
+					) {
+						Ok((b, f)) => (b, f),
+						Err(e) => {
+							error!("Build block error {}", e);
+							continue;
+						}
+					};
 
 					{
-						let mut state = self.current_state.write();
+						let mut state = self
+							.current_state
+							.write()
+							.unwrap_or_else(|e| e.into_inner());
 
 						// scaled difficulty
 						state.current_difficulty =
@@ -637,10 +701,14 @@ impl Handler {
 					self.workers.update_block_height(new_block.header.height);
 					let difficulty = new_block.header.total_difficulty() - head.total_difficulty;
 					self.workers.update_network_difficulty(difficulty.to_num());
-					self.workers.update_network_hashrate();
+					self.workers
+						.update_network_hashrate(self.chain.get_context_id());
 
 					{
-						let mut state = self.current_state.write();
+						let mut state = self
+							.current_state
+							.write()
+							.unwrap_or_else(|e| e.into_inner());
 
 						// If this is a new block we will clear the current_block version history
 						if clear_blocks {
@@ -651,7 +719,9 @@ impl Handler {
 					}
 				}
 				// Send this job to all connected workers
-				self.broadcast_job();
+				if let Err(e) = self.broadcast_job() {
+					error!("Stratum failed to broadcast job, {:?}", e);
+				}
 			}
 
 			// Check workers login statuses and do IP pool maintaince
@@ -674,7 +744,7 @@ impl Handler {
 						ip_prof.sort_by(|a, b| b.1.cmp(&a.1));
 
 						while extra_con > 0 && !ip_prof.is_empty() {
-							let prof = ip_prof.pop().unwrap();
+							let prof = ip_prof.pop().ok_or(String::from("Ip pool is empty"))?;
 							warn!("Stratum need to clean {} connections. Will retire {} workers from IP {}", extra_con, prof.2, prof.0);
 							extra_con -= prof.2;
 							banned_ips.insert(prof.0);
@@ -725,13 +795,15 @@ impl Handler {
 			// sleep before restarting loop
 			thread::sleep(Duration::from_millis(5));
 		} // Main Loop
+		info!("Stratum server exited");
+		Ok(())
 	}
 }
 
 // ----------------------------------------
 // Worker Factory Thread Function
 // Returned runtime must be kept for a server lifetime
-fn accept_connections(listen_addr: SocketAddr, handler: Arc<Handler>) {
+fn accept_connections(stop_state: Arc<StopState>, listen_addr: SocketAddr, handler: Arc<Handler>) {
 	info!("Start tokio stratum server");
 
 	if !handler.config.ip_white_list.is_empty() {
@@ -774,13 +846,20 @@ fn accept_connections(listen_addr: SocketAddr, handler: Arc<Handler>) {
 
 		let server = async_stream::stream! {
             loop {
-                match listener.accept().await {
-                    Ok((socket, _)) => yield socket,
-                    Err(e) => {
+				if stop_state.is_stopped() {
+					break;
+				}
+
+				match mwc_util::tokio::time::timeout(Duration::from_secs(1), listener.accept()).await {
+					Ok(Ok((socket, _))) => yield socket,
+					Ok(Err(e)) => {
                         error!("accept error = {:?}", e);
                         continue;
                     }
-                }
+					Err(_) => { // timeout
+						continue;
+					}
+				}
             }
         }
             .for_each(move |socket| {
@@ -814,6 +893,12 @@ fn accept_connections(listen_addr: SocketAddr, handler: Arc<Handler>) {
                         true
                     };
 
+                    if !accepting_connection {
+                        let mut socket = socket;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+
                     handler.worker_connections.fetch_add(1, Ordering::Relaxed);
                     let ip_pool = handler.ip_pool.clone();
 
@@ -828,7 +913,8 @@ fn accept_connections(listen_addr: SocketAddr, handler: Arc<Handler>) {
                     ip_pool.add_worker(&ip);
 
                     let framed = Framed::new(socket, LinesCodec::new());
-                    let (mut writer, mut reader) = framed.split();
+                    let (writer, mut reader) = framed.split();
+					let writer = Arc::new(Mutex::new(writer));
 
                     let h = handler.clone();
                     let workers = h.workers.clone();
@@ -838,54 +924,87 @@ fn accept_connections(listen_addr: SocketAddr, handler: Arc<Handler>) {
                     let ip_pool_clone3 = ip_pool.clone();
 
                     let read = async move {
-                        if accepting_connection {
-                            while let Some(line) = reader.try_next().await.map_err(|e| {
-                                ip_pool_clone2.report_fail_noise(&ip_clone2);
-                                error!("error processing request to stratum, {}", e)
-                            })? {
-                                if !line.is_empty() {
-                                    debug!("get request: {}", line);
-                                    let request = serde_json::from_str(&line).map_err(|e| {
-                                        ip_pool_clone3.report_fail_noise(&ip_clone2);
-                                        error!("error serializing line: {}", e)
-                                    })?;
-                                    let resp = h.handle_rpc_requests(request, worker_id, &ip_clone);
-                                    workers.send_to(&worker_id, resp);
-                                }
-                            }
-                        }
+						loop {
+							let next = mwc_util::tokio::time::timeout(
+								Duration::from_secs(300), // waiting any response from worker for 5 minutes. Should be enough
+								reader.try_next(),
+							)
+								.await;
 
-                        Result::<_, ()>::Ok(())
-                    };
+							match next {
+								Ok(Ok(Some(line))) => {
+									if !line.is_empty() {
+										debug!("get request: {}", line);
+										let request = serde_json::from_str(&line).map_err(|e| {
+											ip_pool_clone3.report_fail_noise(&ip_clone2);
+											error!("error serializing line: {}", e)
+										})?;
+										let resp =
+											h.handle_rpc_requests(request, worker_id, &ip_clone);
+										workers.send_to(&worker_id, resp);
+									}
+								}
+								Ok(Ok(None)) => {
+									// Peer closed
+									break;
+								}
+								Ok(Err(e)) => {
+									ip_pool_clone2.report_fail_noise(&ip_clone2);
+									error!("error processing request to stratum, {}", e);
+									break;
+								}
+								Err(_) => {
+									// Idle timeout, drop connection to avoid CLOSE_WAIT leaks
+									warn!(
+										"Stratum read idle timeout for worker {}, ip {}",
+										worker_id, ip_clone2
+									);
+									break;
+								}
+							}
+						}
 
-                    let write = async move {
-                        if accepting_connection {
-                            while let Some(line) = rx.next().await {
-                                // No need to add line separator for the client, because
-                                // Frames with LinesCodec does that.
-                                writer.send(line).await.map_err(|e| {
-                                    error!("stratum cannot send data to worker, {}", e)
-                                })?;
-                            }
-                        }
-                        Result::<_, ()>::Ok(())
-                    };
+						Result::<_, ()>::Ok(())
+					};
 
-                    let task = async move {
-                        pin_mut!(read, write);
-                        let rw = futures::future::select(read, write);
+					let writer2 = writer.clone();
+					let write = async move {
+						while let Some(line) = rx.next().await {
+							// No need to add line separator for the client, because
+							// Frames with LinesCodec does that.
+							mwc_util::tokio::time::timeout(
+								Duration::from_secs(10),
+								writer2.lock().await.send(line),
+							)
+								.await
+								.map_err(|_| {
+									error!(
+										"stratum cannot send data to worker, send timed out"
+									)
+								})?
+								.map_err(|e| {
+									error!("stratum cannot send data to worker, {}", e)
+								})?;
+						}
+						Result::<_, ()>::Ok(())
+					};
+
+					let task = async move {
+						pin_mut!(read, write);
+						let rw = futures::future::select(read, write);
                         futures::future::select(rw, kill_switch_receiver).await;
+                        let _ = writer.lock().await.close().await;
                         handler.workers.remove_worker(worker_id);
+                        handler.worker_connections.fetch_sub(1, Ordering::Relaxed);
                         info!("Worker {} disconnected", worker_id);
                     };
-                    tokio::spawn(task);
+					global_runtime().spawn(task);
                 }
             });
 		server.await
 	};
 
-	let rt = Runtime::new().unwrap();
-	rt.block_on(task);
+	run_global_async_block(task);
 }
 
 // ----------------------------------------
@@ -897,6 +1016,7 @@ pub struct StratumServer {
 	chain: Arc<chain::Chain>,
 	pub tx_pool: ServerTxPool,
 	sync_state: Arc<SyncState>,
+	stop_state: Arc<StopState>,
 	stratum_stats: Arc<StratumStats>,
 	ip_pool: Arc<connections::StratumIpPool>,
 	worker_connections: Arc<AtomicI32>,
@@ -910,16 +1030,19 @@ impl StratumServer {
 		tx_pool: ServerTxPool,
 		stratum_stats: Arc<StratumStats>,
 		ip_pool: Arc<connections::StratumIpPool>,
+		sync_state: Arc<SyncState>,
+		stop_state: Arc<StopState>,
 	) -> StratumServer {
 		StratumServer {
 			id: String::from("0"),
 			config,
 			chain,
 			tx_pool,
-			sync_state: Arc::new(SyncState::new()),
+			sync_state: sync_state,
 			stratum_stats: stratum_stats,
 			ip_pool,
 			worker_connections: Arc::new(AtomicI32::new(0)),
+			stop_state,
 		}
 	}
 
@@ -928,50 +1051,78 @@ impl StratumServer {
 	/// existing chain anytime required and sending that to the connected
 	/// stratum miner, proxy, or pool, and accepts full solutions to
 	/// be submitted.
-	pub fn run_loop(&mut self, proof_size: usize, sync_state: Arc<SyncState>) {
+	pub fn run_loop(&mut self, proof_size: usize) {
 		info!(
 			"(Server ID: {}) Starting stratum server with proof_size = {}",
 			self.id, proof_size
 		);
 
-		self.sync_state = sync_state;
+		let stratum_server_addr = match &self.config.stratum_server_addr {
+			Some(adr) => adr.clone(),
+			None => {
+				error!("Invalid config. 'stratum_server_addr' is not defined.");
+				return;
+			}
+		};
 
-		let listen_addr = self
-			.config
-			.stratum_server_addr
-			.clone()
-			.unwrap()
-			.parse()
-			.expect("Stratum: Incorrect address ");
+		let listen_addr = match stratum_server_addr.parse() {
+			Ok(addr) => addr,
+			Err(e) => {
+				error!(
+					"Stratum: Incorrect address {}, exiting...  Error: {}",
+					stratum_server_addr, e
+				);
+				return;
+			}
+		};
 
 		let handler = Arc::new(Handler::from_stratum(&self));
 		let h = handler.clone();
 
-		let _listener_th = thread::spawn(move || {
-			accept_connections(listen_addr, h);
-		});
+		let stop_state = self.stop_state.clone();
+		let listener_th = thread::Builder::new()
+			.name("stratum_listener".to_string())
+			.spawn(move || {
+				accept_connections(stop_state, listen_addr, h);
+			});
+
+		let listener_th = match listener_th {
+			Ok(thr) => thr,
+			Err(e) => {
+				error!("Failed to start stratum listener thread, {}", e);
+				return;
+			}
+		};
 
 		// We have started
 		self.stratum_stats.is_running.store(true, Ordering::Relaxed);
-		self.stratum_stats
-			.edge_bits
-			.store(global::min_edge_bits() as u16 + 1, Ordering::Relaxed);
+		self.stratum_stats.edge_bits.store(
+			global::min_edge_bits(self.chain.get_context_id()) as u16 + 1,
+			Ordering::Relaxed,
+		);
 		self.stratum_stats
 			.minimum_share_difficulty
 			.store(self.config.minimum_share_difficulty, Ordering::Relaxed);
 
-		warn!(
-			"Stratum server started on {}",
-			self.config.stratum_server_addr.clone().unwrap()
-		);
+		warn!("Stratum server started on {}", stratum_server_addr);
 
 		// Initial Loop. Waiting node complete syncing
-		while self.sync_state.is_syncing() {
+		while self.sync_state.is_syncing() && !self.stop_state.is_stopped() {
 			thread::sleep(Duration::from_millis(50));
 		}
 
-		handler.run(&self.config, &self.tx_pool);
+		if let Err(e) = handler.run(&self.config, &self.tx_pool) {
+			error!("Stratum exiting becasue of handler run error, {}", e);
+			self.stop_state.stop();
+		}
+
+		let _ = listener_th.join();
 	} // fn run_loop()
+
+	/// Return app context id
+	pub fn get_context_id(&self) -> u32 {
+		self.chain.get_context_id()
+	}
 } // StratumServer
 
 // Utility function to parse a JSON RPC parameter object, returning a proper

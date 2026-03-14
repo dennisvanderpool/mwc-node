@@ -16,10 +16,6 @@
 //! This module allows to register callbacks on certain events. To add a custom
 //! callback simply implement the coresponding trait and add it to the init function
 
-extern crate hyper;
-extern crate hyper_rustls;
-extern crate tokio;
-
 use crate::chain::BlockStatus;
 use crate::common::types::{ServerConfig, WebHooksConfig};
 use crate::core::core;
@@ -31,11 +27,12 @@ use hyper::header::HeaderValue;
 use hyper::Client;
 use hyper::{Body, Method, Request};
 use hyper_rustls::HttpsConnector;
-use mwc_util::ToHex;
+use mwc_core::core::hash::Hash;
+use mwc_util::{global_runtime, ToHex};
 use serde::Serialize;
 use serde_json::{json, to_string};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::runtime::{Builder, Runtime};
 
 /// Returns the list of event hooks that will be initialized for network events
 pub fn init_net_hooks(config: &ServerConfig) -> Vec<Box<dyn NetEvents + Send + Sync>> {
@@ -44,6 +41,7 @@ pub fn init_net_hooks(config: &ServerConfig) -> Vec<Box<dyn NetEvents + Send + S
 	if config.webhook_config.block_received_url.is_some()
 		|| config.webhook_config.tx_received_url.is_some()
 		|| config.webhook_config.header_received_url.is_some()
+		|| config.webhook_config.callback.is_some()
 	{
 		list.push(Box::new(WebHook::from_config(&config.webhook_config)));
 	}
@@ -87,7 +85,7 @@ impl NetEvents for EventLogger {
 	fn on_transaction_received(&self, tx: &core::Transaction) {
 		info!(
 			"Received tx {}, [in/out/kern: {}/{}/{}] going to process.",
-			tx.hash(),
+			tx.hash().unwrap_or(Hash::default()),
 			tx.inputs().len(),
 			tx.outputs().len(),
 			tx.kernels().len(),
@@ -97,7 +95,7 @@ impl NetEvents for EventLogger {
 	fn on_block_received(&self, block: &core::Block, addr: &PeerAddr) {
 		info!(
 			"Received block {} at {} from {} [in/out/kern: {}/{}/{}] going to process.",
-			block.hash(),
+			block.hash().unwrap_or(Hash::default()),
 			block.header.height,
 			addr,
 			block.inputs().len(),
@@ -109,7 +107,7 @@ impl NetEvents for EventLogger {
 	fn on_header_received(&self, header: &core::BlockHeader, addr: &PeerAddr) {
 		info!(
 			"Received block header {} at {} from {}, going to process.",
-			header.hash(),
+			header.hash().unwrap_or(Hash::default()),
 			header.height,
 			addr
 		);
@@ -126,13 +124,13 @@ impl ChainEvents for EventLogger {
 			} => {
 				warn!(
 					"block_accepted (REORG!): {} at {}, (prev: {} at {}, prev_head: {} at {}, fork_point: {} at {}, depth: {})",
-					block.hash(),
+					block.hash().unwrap_or(Hash::default()),
 					block.header.height,
-					prev.hash(),
+					prev.hash().unwrap_or(Hash::default()),
 					prev.height,
-					prev_head.hash(),
+					prev_head.hash().unwrap_or(Hash::default()),
 					prev_head.height,
-					fork_point.hash(),
+					fork_point.hash().unwrap_or(Hash::default()),
 					fork_point.height,
 					prev_head.height.saturating_sub(fork_point.height),
 				);
@@ -144,13 +142,13 @@ impl ChainEvents for EventLogger {
 			} => {
 				debug!(
 					"block_accepted (fork?): {} at {}, (prev: {} at {}, head: {} at {}, fork_point: {} at {}, depth: {})",
-					block.hash(),
+					block.hash().unwrap_or(Hash::default()),
 					block.header.height,
-					prev.hash(),
+					prev.hash().unwrap_or(Hash::default()),
 					prev.height,
-					head.hash(),
+					head.hash().unwrap_or(Hash::default()),
 					head.height,
-					fork_point.hash(),
+					fork_point.hash().unwrap_or(Hash::default()),
 					fork_point.height,
 					head.height.saturating_sub(fork_point.height),
 				);
@@ -158,9 +156,9 @@ impl ChainEvents for EventLogger {
 			BlockStatus::Next { prev } => {
 				debug!(
 					"block_accepted (head+): {} at {} (prev: {} at {})",
-					block.hash(),
+					block.hash().unwrap_or(Hash::default()),
 					block.header.height,
-					prev.hash(),
+					prev.hash().unwrap_or(Hash::default()),
 					prev.height,
 				);
 			}
@@ -200,8 +198,8 @@ struct WebHook {
 	block_accepted_url: Option<hyper::Uri>,
 	/// The hyper client to be used for all requests
 	client: Client<HttpsConnector<HttpConnector>>,
-	/// The tokio event loop
-	runtime: Runtime,
+	/// Callback for lib usage
+	callback: Arc<Option<Box<dyn Fn(&str, &serde_json::Value) + Send + Sync>>>,
 }
 
 impl WebHook {
@@ -213,6 +211,7 @@ impl WebHook {
 		block_accepted_url: Option<hyper::Uri>,
 		nthreads: u16,
 		timeout: u16,
+		callback: Arc<Option<Box<dyn Fn(&str, &serde_json::Value) + Send + Sync>>>,
 	) -> WebHook {
 		let keep_alive = Duration::from_secs(timeout as u64);
 
@@ -237,11 +236,7 @@ impl WebHook {
 			header_received_url,
 			block_accepted_url,
 			client,
-			runtime: Builder::new_multi_thread()
-				.enable_all()
-				.worker_threads(nthreads as usize)
-				.build()
-				.unwrap(),
+			callback,
 		}
 	}
 
@@ -254,6 +249,7 @@ impl WebHook {
 			parse_url(&config.block_accepted_url),
 			config.nthreads,
 			config.timeout,
+			config.callback.clone(),
 		)
 	}
 
@@ -270,7 +266,7 @@ impl WebHook {
 			warn!("Error sending POST request to {}, error: {}", url, e);
 		});
 
-		self.runtime.spawn(future);
+		global_runtime().spawn(future);
 	}
 	fn make_request<T: Serialize>(&self, payload: &T, uri: &Option<hyper::Uri>) -> bool {
 		if let Some(url) = uri {
@@ -303,23 +299,28 @@ impl ChainEvents for WebHook {
 		{
 			let depth = prev_head.height.saturating_sub(fork_point.height);
 			json!({
-				"hash": block.header.hash().to_hex(),
+				"hash": block.header.hash().unwrap_or(Hash::default()).to_hex(),
 				"status": status_str,
 				"data": block,
 				"depth": depth
 			})
 		} else {
 			json!({
-				"hash": block.header.hash().to_hex(),
+				"hash": block.header.hash().unwrap_or(Hash::default()).to_hex(),
 				"status": status_str,
 				"data": block
 			})
 		};
 
+		self.callback
+			.as_ref()
+			.as_ref()
+			.map(|f| f("block_accepted", &payload));
+
 		if !self.make_request(&payload, &self.block_accepted_url) {
 			error!(
 				"Failed to serialize block {} at height {}",
-				block.hash(),
+				block.hash().unwrap_or(Hash::default()),
 				block.header.height
 			);
 		}
@@ -330,25 +331,39 @@ impl NetEvents for WebHook {
 	/// Triggers when a new transaction arrives
 	fn on_transaction_received(&self, tx: &core::Transaction) {
 		let payload = json!({
-			"hash": tx.hash().to_hex(),
+			"hash": tx.hash().unwrap_or(Hash::default()).to_hex(),
 			"data": tx
 		});
+
+		self.callback
+			.as_ref()
+			.as_ref()
+			.map(|f| f("transaction_received", &payload));
 		if !self.make_request(&payload, &self.tx_received_url) {
-			error!("Failed to serialize transaction {}", tx.hash());
+			error!(
+				"Failed to serialize transaction {}",
+				tx.hash().unwrap_or(Hash::default())
+			);
 		}
 	}
 
 	/// Triggers when a new block arrives
 	fn on_block_received(&self, block: &core::Block, addr: &PeerAddr) {
 		let payload = json!({
-			"hash": block.header.hash().to_hex(),
+			"hash": block.header.hash().unwrap_or(Hash::default()).to_hex(),
 			"peer": addr,
 			"data": block
 		});
+
+		self.callback
+			.as_ref()
+			.as_ref()
+			.map(|f| f("block_received", &payload));
+
 		if !self.make_request(&payload, &self.block_received_url) {
 			error!(
 				"Failed to serialize block {} at height {}",
-				block.hash().to_hex(),
+				block.hash().unwrap_or(Hash::default()).to_hex(),
 				block.header.height
 			);
 		}
@@ -357,14 +372,20 @@ impl NetEvents for WebHook {
 	/// Triggers when a new block header arrives
 	fn on_header_received(&self, header: &core::BlockHeader, addr: &PeerAddr) {
 		let payload = json!({
-			"hash": header.hash().to_hex(),
+			"hash": header.hash().unwrap_or(Hash::default()).to_hex(),
 			"peer": addr,
 			"data": header
 		});
+
+		self.callback
+			.as_ref()
+			.as_ref()
+			.map(|f| f("header_received", &payload));
+
 		if !self.make_request(&payload, &self.header_received_url) {
 			error!(
 				"Failed to serialize header {} at height {}",
-				header.hash(),
+				header.hash().unwrap_or(Hash::default()),
 				header.height
 			);
 		}

@@ -27,6 +27,9 @@ pub enum MerkleProofError {
 	/// Merkle proof root hash does not match when attempting to verify.
 	#[error("Merkle Proof root mismatch")]
 	RootMismatch,
+	/// Geeneric error
+	#[error("{0}")]
+	Generic(String),
 }
 
 /// A Merkle proof that proves a particular element exists in the MMR.
@@ -80,15 +83,17 @@ impl MerkleProof {
 	/// Serialize the Merkle proof as a hex string (for api json endpoints)
 	pub fn to_hex(&self) -> String {
 		let mut vec = Vec::new();
-		ser::serialize_default(&mut vec, &self).expect("serialization failed");
-		vec.to_hex()
+		match ser::serialize_default(&mut vec, &self) {
+			Ok(_) => vec.to_hex(),
+			Err(_) => format!("<INVALID PROOF>"),
+		}
 	}
 
 	/// Convert hex string representation back to a Merkle proof instance
-	pub fn from_hex(hex: &str) -> Result<MerkleProof, String> {
+	pub fn from_hex(context_id: u32, hex: &str) -> Result<MerkleProof, String> {
 		let bytes =
 			util::from_hex(hex).map_err(|e| format!("Merkle Proof HEX conversion error, {}", e))?;
-		let res = ser::deserialize_default(&mut &bytes[..])
+		let res = ser::deserialize_default(context_id, &mut &bytes[..])
 			.map_err(|e| format!("failed to deserialize a Merkle Proof, {}", e))?;
 		Ok(res)
 	}
@@ -123,6 +128,9 @@ impl MerkleProof {
 		} else {
 			element.hash_with_index(node_pos0)
 		};
+
+		let node_hash = node_hash
+			.map_err(|e| MerkleProofError::Generic(format!("Unable to build a hash, {}", e)))?;
 
 		// handle special case of only a single entry in the MMR
 		// (no siblings to hash together)

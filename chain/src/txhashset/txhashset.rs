@@ -120,10 +120,11 @@ impl<T: PMMRable> PMMRHandle<T> {
 		path: P,
 		prunable: bool,
 		version: ProtocolVersion,
+		context_id: u32,
 		header: Option<&BlockHeader>,
 	) -> Result<PMMRHandle<T>, Error> {
 		fs::create_dir_all(&path)?;
-		let backend = PMMRBackend::new(&path, prunable, version, header)?;
+		let backend = PMMRBackend::new(&path, prunable, version, context_id, header)?;
 		let size = backend.unpruned_size();
 		Ok(PMMRHandle { backend, size })
 	}
@@ -134,11 +135,15 @@ impl PMMRHandle<BlockHeader> {
 	pub fn init_head(&mut self, head: &Tip) -> Result<(), Error> {
 		let head_hash = self.head_hash()?;
 		let expected_hash = self.get_header_hash_by_height(head.height)?;
-		if head.hash() != expected_hash {
+		if head
+			.hash()
+			.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?
+			!= expected_hash
+		{
 			error!(
 				"header PMMR inconsistent: {} vs {} at {}",
 				expected_hash,
-				head.hash(),
+				head.hash().unwrap_or(Hash::default()),
 				head.height
 			);
 			return Err(Error::Other("header PMMR inconsistent".to_string()));
@@ -154,7 +159,7 @@ impl PMMRHandle<BlockHeader> {
 		);
 		debug!(
 			"init_head: header PMMR: resetting to {} at pos {} (height {})",
-			head.hash(),
+			head.hash().unwrap_or(Hash::default()),
 			size,
 			head.height
 		);
@@ -171,7 +176,9 @@ impl PMMRHandle<BlockHeader> {
 		let pos = pmmr::insertion_to_pmmr_index(height);
 		let header_pmmr = ReadonlyPMMR::at(&self.backend, self.size);
 		if let Some(entry) = header_pmmr.get_data(pos) {
-			Ok(entry.hash())
+			Ok(entry
+				.hash()
+				.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?)
 		} else {
 			Err(Error::Other(format!(
 				"not found header hash for height {}",
@@ -189,7 +196,9 @@ impl PMMRHandle<BlockHeader> {
 		let header_pmmr = ReadonlyPMMR::at(&self.backend, self.size);
 		let leaf_pos = pmmr::bintree_rightmost(self.size - 1);
 		if let Some(entry) = header_pmmr.get_data(leaf_pos) {
-			Ok(entry.hash())
+			Ok(entry
+				.hash()
+				.map_err(|e| Error::Other(format!("Header hash calculation error, {}", e)))?)
 		} else {
 			Err(Error::Other("failed to find head hash".to_string()))
 		}
@@ -222,12 +231,14 @@ impl TxHashSet {
 		header: Option<&BlockHeader>,
 		secp: &Secp256k1,
 	) -> Result<TxHashSet, Error> {
+		let context_id = commit_index.get_context_id();
 		let output_pmmr_h = PMMRHandle::new(
 			Path::new(&root_dir)
 				.join(TXHASHSET_SUBDIR)
 				.join(OUTPUT_SUBDIR),
 			true,
 			ProtocolVersion(1),
+			context_id,
 			header,
 		)?;
 
@@ -237,6 +248,7 @@ impl TxHashSet {
 				.join(RANGE_PROOF_SUBDIR),
 			true,
 			ProtocolVersion(1),
+			context_id,
 			header,
 		)?;
 
@@ -249,6 +261,7 @@ impl TxHashSet {
 					.join(KERNEL_SUBDIR),
 				false, // not prunable
 				version,
+				context_id,
 				None,
 			)?;
 			if handle.size == 0 {
@@ -524,7 +537,7 @@ impl TxHashSet {
 		status: Option<Arc<SyncState>>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
-		if !global::is_nrd_enabled() {
+		if !global::is_nrd_enabled(batch.db.get_context_id()) {
 			return Ok(());
 		}
 
@@ -541,7 +554,7 @@ impl TxHashSet {
 
 		debug!(
 			"verify_kernel_pos_index: header: {} at {}, prev kernel_mmr_size: {}",
-			from_header.hash(),
+			from_header.hash().unwrap_or(Hash::default()),
 			from_header.height,
 			prev_size,
 		);
@@ -699,6 +712,7 @@ impl TxHashSet {
 ///
 /// The unit of work is always discarded (always rollback) as this is read-only.
 pub fn extending_readonly<F, T>(
+	context_id: u32,
 	handle: &mut PMMRHandle<BlockHeader>,
 	trees: &mut TxHashSet,
 	inner: F,
@@ -717,7 +731,7 @@ where
 	let res = {
 		let header_pmmr = PMMR::at(&mut handle.backend, handle.size);
 		let mut header_extension = HeaderExtension::new(header_pmmr, header_head);
-		let mut extension = Extension::new(trees, head);
+		let mut extension = Extension::new(context_id, trees, head);
 		let mut extension_pair = ExtensionPair {
 			header_extension: &mut header_extension,
 			extension: &mut extension,
@@ -806,6 +820,7 @@ where
 	let sizes: (u64, u64, u64);
 	let res: Result<T, Error>;
 	let rollback: bool;
+	let context_id = batch.db.get_context_id();
 
 	let head = batch.head()?;
 	let header_head = batch.header_head()?;
@@ -818,7 +833,7 @@ where
 
 		let header_pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
 		let mut header_extension = HeaderExtension::new(header_pmmr, header_head);
-		let mut extension = Extension::new(trees, head);
+		let mut extension = Extension::new(context_id, trees, head);
 		let mut extension_pair = ExtensionPair {
 			header_extension: &mut header_extension,
 			extension: &mut extension,
@@ -974,7 +989,16 @@ impl<'a> HeaderExtension<'a> {
 
 	/// Get the header hash for the specified pos from the underlying MMR backend.
 	fn get_header_hash(&self, pos0: u64) -> Option<Hash> {
-		self.pmmr.get_data(pos0).map(|x| x.hash())
+		match self.pmmr.get_data(pos0) {
+			None => None,
+			Some(header) => match header.hash() {
+				Ok(hash) => Some(hash),
+				Err(e) => {
+					error!("Unable calculate hash for a header, {}", e);
+					None
+				}
+			},
+		}
 	}
 
 	/// The head representing the furthest extent of the current extension.
@@ -1019,7 +1043,11 @@ impl<'a> HeaderExtension<'a> {
 			return Ok(false);
 		}
 		let chain_header = self.get_header_by_height(t.height, batch)?;
-		Ok(chain_header.hash() == t.hash())
+		Ok(chain_header
+			.hash()
+			.map_err(|e| Error::Other(format!("Build header hash error, {}", e)))?
+			== t.hash()
+				.map_err(|e| Error::Other(format!("Build Tip hash error, {}", e)))?)
 	}
 
 	/// Force the rollback of this extension, no matter the result.
@@ -1046,9 +1074,9 @@ impl<'a> HeaderExtension<'a> {
 	pub fn rewind(&mut self, header: &BlockHeader) -> Result<(), Error> {
 		debug!(
 			"Rewind header extension to {} at {} from {} at {}",
-			header.hash(),
+			header.hash().unwrap_or(Hash::default()),
 			header.height,
-			self.head.hash(),
+			self.head.hash().unwrap_or(Hash::default()),
 			self.head.height,
 		);
 
@@ -1112,6 +1140,7 @@ pub struct Extension<'a> {
 	kernel_pmmr: PMMR<'a, TxKernel, PMMRBackend<TxKernel>>,
 	/// Rollback flag.
 	rollback: bool,
+	context_id: u32,
 }
 
 impl<'a> Committed for Extension<'a> {
@@ -1143,13 +1172,14 @@ impl<'a> Committed for Extension<'a> {
 }
 
 impl<'a> Extension<'a> {
-	fn new(trees: &'a mut TxHashSet, head: Tip) -> Extension<'a> {
+	fn new(context_id: u32, trees: &'a mut TxHashSet, head: Tip) -> Extension<'a> {
 		Extension {
 			head,
 			output_pmmr: PMMR::at(&mut trees.output_pmmr_h.backend, trees.output_pmmr_h.size),
 			rproof_pmmr: PMMR::at(&mut trees.rproof_pmmr_h.backend, trees.rproof_pmmr_h.size),
 			kernel_pmmr: PMMR::at(&mut trees.kernel_pmmr_h.backend, trees.kernel_pmmr_h.size),
 			rollback: false,
+			context_id,
 		}
 	}
 
@@ -1226,7 +1256,9 @@ impl<'a> Extension<'a> {
 			batch.delete_output_pos_height(&out.commitment())?;
 			//save the spent commitments.
 			let hh = HashHeight {
-				hash: b.hash().clone(),
+				hash: b
+					.hash()
+					.map_err(|e| Error::Other(format!("Build header hash error, {}", e)))?,
 				height: b.header.height.clone(),
 			};
 			batch.save_spent_commitments(&out.commitment().clone(), hh)?;
@@ -1234,7 +1266,11 @@ impl<'a> Extension<'a> {
 
 		// Update the spent index with spent pos.
 		let spent_pos: Vec<_> = spent.into_iter().map(|(_, pos)| pos).collect();
-		batch.save_spent_index(&b.hash(), &spent_pos)?;
+		batch.save_spent_index(
+			&b.hash()
+				.map_err(|e| Error::Other(format!("Build header hash error, {}", e)))?,
+			&spent_pos,
+		)?;
 
 		// Apply the kernels to the kernel MMR.
 		// Note: This validates and NRD relative height locks via the "recent" kernel index.
@@ -1555,9 +1591,9 @@ impl<'a> Extension<'a> {
 	) -> Result<(), Error> {
 		debug!(
 			"Rewind extension to {} at {} from {} at {}",
-			header.hash(),
+			header.hash().unwrap_or(Hash::default()),
 			header.height,
-			self.head.hash(),
+			self.head.hash().unwrap_or(Hash::default()),
 			self.head.height
 		);
 
@@ -1567,7 +1603,12 @@ impl<'a> Extension<'a> {
 		// undone during rewind).
 		// Rewound output pos will be removed from the MMR.
 		// Rewound input (spent) pos will be added back to the MMR.
-		let head_header = batch.get_block_header(&self.head.hash())?;
+		let head_header = batch.get_block_header(
+			&self
+				.head
+				.hash()
+				.map_err(|e| Error::Other(format!("Build tip hash error, {}", e)))?,
+		)?;
 
 		if head_header.height <= header.height {
 			// Nothing to rewind but we do want to truncate the MMRs at header for consistency.
@@ -1575,7 +1616,11 @@ impl<'a> Extension<'a> {
 		} else {
 			let mut current = head_header;
 			while header.height < current.height {
-				let block = batch.get_block(&current.hash())?;
+				let block = batch.get_block(
+					&current
+						.hash()
+						.map_err(|e| Error::Other(format!("Build header hash error, {}", e)))?,
+				)?;
 				self.rewind_single_block(&block, batch, header_ext)?;
 				current = batch.get_previous_header(&current)?;
 			}
@@ -1600,22 +1645,30 @@ impl<'a> Extension<'a> {
 		let prev_header = batch.get_previous_header(&header)?;
 
 		// The spent index allows us to conveniently "unspend" everything in a block.
-		let spent = batch.get_spent_index(&header.hash());
+		let spent = batch.get_spent_index(
+			&header
+				.hash()
+				.map_err(|e| Error::Other(format!("Build header hash error, {}", e)))?,
+		);
 
 		let spent_pos: Vec<_> = if let Ok(ref spent) = spent {
 			spent.iter().map(|x| x.pos).collect()
 		} else {
 			warn!(
 				"rewind_single_block: fallback to legacy input bitmap for block {} at {}",
-				header.hash(),
+				header.hash().unwrap_or(Hash::default()),
 				header.height
 			);
-			if let Ok(bitmap) = batch.get_block_input_bitmap(&header.hash()) {
+			if let Ok(bitmap) = batch.get_block_input_bitmap(
+				&header
+					.hash()
+					.map_err(|e| Error::Other(format!("Build header hash error, {}", e)))?,
+			) {
 				bitmap.iter().map(|x| x.into()).collect()
 			} else {
 				warn!(
 					"rewind_single_block: fallback to calculating spent inputs for block {} at {}",
-					header.hash(),
+					header.hash().unwrap_or(Hash::default()),
 					header.height
 				);
 				let spent = self
@@ -1643,14 +1696,14 @@ impl<'a> Extension<'a> {
 			warn!(
 				"rewind_single_block: {} output_pos entries missing for: {} at {}",
 				missing_count,
-				header.hash(),
+				header.hash().unwrap_or(Hash::default()),
 				header.height,
 			);
 		}
 
 		// If NRD feature flag is enabled rewind the kernel_pos index
 		// for any NRD kernels in the block being rewound.
-		if global::is_nrd_enabled() {
+		if global::is_nrd_enabled(self.context_id) {
 			let kernel_index = store::nrd_recent_kernel_index();
 			for kernel in block.kernels() {
 				if let KernelFeatures::NoRecentDuplicate { .. } = kernel.features {
@@ -1772,7 +1825,7 @@ impl<'a> Extension<'a> {
 		let now = Instant::now();
 
 		let (utxo_sum, kernel_sum) = self.verify_kernel_sums(
-			header.total_overage(genesis.kernel_mmr_size > 0),
+			header.total_overage(self.context_id, genesis.kernel_mmr_size > 0),
 			header.total_kernel_offset(),
 			secp,
 		)?;
@@ -1970,7 +2023,9 @@ impl<'a> Extension<'a> {
 			return Ok(());
 		}
 
-		let handler = running_tasks.pop_front().expect("num_cores is zero?");
+		let handler = running_tasks.pop_front().ok_or(Error::Other(
+			"wait_for_kernel_tasks internal error, no running task is available".into(),
+		))?;
 		let result = handler
 			.join()
 			.map_err(|_| Error::Other("crossbeam runtime error".to_string()))?;
@@ -2121,7 +2176,9 @@ impl<'a> Extension<'a> {
 			return Ok(());
 		}
 
-		let handler = running_tasks.pop_front().expect("num_cores is zero?");
+		let handler = running_tasks.pop_front().ok_or(Error::Other(
+			"wait_for_rangeproofs_tasks internal error, no running task is available".into(),
+		))?;
 		let result = handler
 			.join()
 			.map_err(|_| Error::Other("crossbeam runtime error".to_string()))?;
@@ -2149,7 +2206,14 @@ impl<'a> Extension<'a> {
 /// Packages the txhashset data files into a zip and returns a Read to the
 /// resulting file
 pub fn zip_read(root_dir: String, header: &BlockHeader) -> Result<File, Error> {
-	let txhashset_zip = format!("{}_{}.zip", TXHASHSET_ZIP, header.hash().to_string());
+	let txhashset_zip = format!(
+		"{}_{}.zip",
+		TXHASHSET_ZIP,
+		header
+			.hash()
+			.map_err(|e| Error::Other(format!("Build header hash error, {}", e)))?
+			.to_string()
+	);
 
 	let txhashset_path = Path::new(&root_dir).join(TXHASHSET_SUBDIR);
 	let zip_path = Path::new(&root_dir).join(txhashset_zip);
@@ -2159,7 +2223,7 @@ pub fn zip_read(root_dir: String, header: &BlockHeader) -> Result<File, Error> {
 	if let Ok(zip) = zip_file {
 		debug!(
 			"zip_read: {} at {}: reusing existing zip file: {:?}",
-			header.hash(),
+			header.hash().unwrap_or(Hash::default()),
 			header.height,
 			zip_path
 		);
@@ -2184,7 +2248,10 @@ pub fn zip_read(root_dir: String, header: &BlockHeader) -> Result<File, Error> {
 		let temp_txhashset_path = Path::new(&root_dir).join(format!(
 			"{}_zip_{}",
 			TXHASHSET_SUBDIR,
-			header.hash().to_string()
+			header
+				.hash()
+				.map_err(|e| Error::Other(format!("Build header hash error, {}", e)))?
+				.to_string()
 		));
 		// Remove temp dir if it exist
 		if temp_txhashset_path.exists() {
@@ -2205,7 +2272,7 @@ pub fn zip_read(root_dir: String, header: &BlockHeader) -> Result<File, Error> {
 
 	debug!(
 		"zip_read: {} at {}: created zip file: {:?}",
-		header.hash(),
+		header.hash().unwrap_or(Hash::default()),
 		header.height,
 		zip_path
 	);
@@ -2243,8 +2310,14 @@ fn file_list(header: &BlockHeader) -> Vec<PathBuf> {
 		PathBuf::from("rangeproof/pmmr_hash.bin"),
 		PathBuf::from("rangeproof/pmmr_prun.bin"),
 		// Header specific "rewound" leaf files for output and rangeproof MMR.
-		PathBuf::from(format!("output/pmmr_leaf.bin.{}", header.hash())),
-		PathBuf::from(format!("rangeproof/pmmr_leaf.bin.{}", header.hash())),
+		PathBuf::from(format!(
+			"output/pmmr_leaf.bin.{}",
+			header.hash().unwrap_or(Hash::default())
+		)),
+		PathBuf::from(format!(
+			"rangeproof/pmmr_leaf.bin.{}",
+			header.hash().unwrap_or(Hash::default())
+		)),
 	]
 }
 
@@ -2312,7 +2385,11 @@ fn input_pos_to_rewind(
 	let mut bitmap = Bitmap::new();
 	let mut current = head_header.clone();
 	while current.height > block_header.height {
-		if let Ok(block_bitmap) = batch.get_block_input_bitmap(&current.hash()) {
+		if let Ok(block_bitmap) = batch.get_block_input_bitmap(
+			&current
+				.hash()
+				.map_err(|e| Error::Other(format!("Build header hash error, {}", e)))?,
+		) {
 			bitmap.or_inplace(&block_bitmap);
 		}
 		current = batch.get_previous_header(&current)?;
@@ -2322,7 +2399,7 @@ fn input_pos_to_rewind(
 
 /// If NRD enabled then enforce NRD relative height rules.
 fn apply_kernel_rules(kernel: &TxKernel, pos: CommitPos, batch: &Batch<'_>) -> Result<(), Error> {
-	if !global::is_nrd_enabled() {
+	if !global::is_nrd_enabled(batch.db.get_context_id()) {
 		return Ok(());
 	}
 	match kernel.features {

@@ -16,6 +16,7 @@
 use mwc_chain as chain;
 use mwc_core as core;
 use mwc_util as util;
+use std::collections::HashSet;
 
 use std::sync::Arc;
 
@@ -35,26 +36,30 @@ mod chain_test_helper;
 
 fn test_pibd_chain_validation_impl(is_test_chain: bool, src_root_dir: &str) {
 	global::set_local_chain_type(global::ChainTypes::Mainnet);
-	let mut genesis = genesis::genesis_main();
+	global::set_local_nrd_enabled(true);
+	let mut genesis = genesis::genesis_main(0);
 	// Height at which to read kernel segments (lower than thresholds defined in spec - for testing)
 
 	if is_test_chain {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		genesis = pow::mine_genesis_block().unwrap();
+		genesis = pow::mine_genesis_block(0).unwrap();
 	}
+	global::set_local_nrd_enabled(true);
 
 	{
-		println!("Reading Chain, genesis block: {}", genesis.hash());
+		println!("Reading Chain, genesis block: {}", genesis.hash().unwrap());
 		let dummy_adapter = Arc::new(NoopAdapter {});
 
 		// The original chain we're reading from
 		let src_chain = Arc::new(
 			chain::Chain::init(
+				0,
 				src_root_dir.into(),
 				dummy_adapter.clone(),
 				genesis.clone(),
 				pow::verify_size,
 				false,
+				HashSet::new(),
 			)
 			.unwrap(),
 		);
@@ -66,7 +71,7 @@ fn test_pibd_chain_validation_impl(is_test_chain: bool, src_root_dir: &str) {
 		.expect("Source chain validation failed, stop");*/
 
 		let sh = src_chain.get_header_by_height(0).unwrap();
-		println!("Source Genesis - {}", sh.hash());
+		println!("Source Genesis - {}", sh.hash().unwrap());
 
 		let horizon_header = src_chain.txhashset_archive_header().unwrap();
 
@@ -140,7 +145,7 @@ fn test_pibd_chain_validation_impl(is_test_chain: bool, src_root_dir: &str) {
 			}
 		}
 
-		println!("Accumulator Root: {}", bitmap_accumulator.root());
+		println!("Accumulator Root: {}", bitmap_accumulator.root().unwrap());
 
 		let output_segments = Desegmenter::generate_segments(
 			constants::PEDERSEN_COMMITMENT_SIZE,

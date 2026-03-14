@@ -21,6 +21,7 @@ use crate::core::core::hash::Hashed;
 use crate::core::core::transaction::Transaction;
 use crate::handlers::blocks_api::{BlockHandler, HeaderHandler};
 use crate::handlers::chain_api::{ChainHandler, KernelHandler, OutputHandler};
+use crate::handlers::peers_api::PeersConnectedHandler;
 use crate::handlers::pool_api::PoolHandler;
 use crate::handlers::transactions_api::TxHashSetHandler;
 use crate::handlers::version_api::VersionHandler;
@@ -29,7 +30,6 @@ use crate::types::{
 	BlockHeaderPrintable, BlockPrintable, LocatedTxKernel, OutputListing, OutputPrintable, Tip,
 	Version,
 };
-use crate::util::RwLock;
 use crate::{rest::*, BlockListing};
 #[cfg(feature = "libp2p")]
 use crate::{Libp2pMessages, Libp2pPeers};
@@ -37,8 +37,11 @@ use crate::{Libp2pMessages, Libp2pPeers};
 use chrono::Utc;
 #[cfg(feature = "libp2p")]
 use mwc_p2p::libp2p_connection;
+use mwc_p2p::types::PeerInfoDisplayLegacy;
 use mwc_util::secp::Secp256k1;
+use std::sync::RwLock;
 use std::sync::Weak;
+use std::time::Instant;
 
 /// Main interface into all node API functions.
 /// Node APIs are split into two separate blocks of functionality
@@ -56,6 +59,7 @@ where
 	pub chain: Weak<Chain>,
 	pub tx_pool: Weak<RwLock<pool::TransactionPool<B, P>>>,
 	pub sync_state: Weak<SyncState>,
+	start_time: Instant,
 }
 
 impl<B, P> Foreign<B, P>
@@ -81,12 +85,14 @@ where
 		chain: Weak<Chain>,
 		tx_pool: Weak<RwLock<pool::TransactionPool<B, P>>>,
 		sync_state: Weak<SyncState>,
+		start_time: Instant,
 	) -> Self {
 		Foreign {
 			peers,
 			chain,
 			tx_pool,
 			sync_state,
+			start_time,
 		}
 	}
 
@@ -327,6 +333,15 @@ where
 		txhashset_handler.block_height_range_to_pmmr_indices(start_block_height, end_block_height)
 	}
 
+	pub fn get_connected_peers(&self) -> Result<Vec<PeerInfoDisplayLegacy>, Error> {
+		let peers_connected_handler = PeersConnectedHandler {
+			peers: self.peers.clone(),
+		};
+		peers_connected_handler
+			.get_connected_peers()
+			.map_err(|e| Error::Internal(format!("Unable to request the connected peers, {}", e)))
+	}
+
 	/// Returns the number of transaction in the transaction pool.
 	///
 	/// # Returns
@@ -390,7 +405,9 @@ where
 		fluff: Option<bool>,
 		secp: &Secp256k1,
 	) -> Result<(), Error> {
-		let tx_hash = tx.hash();
+		let tx_hash = tx
+			.hash()
+			.map_err(|e| Error::Internal(format!("Transaction build hash error, {}", e)))?;
 		let pool_handler = PoolHandler {
 			tx_pool: self.tx_pool.clone(),
 		};
@@ -438,5 +455,10 @@ where
 				.cloned()
 				.collect(),
 		})
+	}
+
+	pub fn get_running_time(&self) -> u64 {
+		let now = Instant::now();
+		now.duration_since(self.start_time).as_secs()
 	}
 }

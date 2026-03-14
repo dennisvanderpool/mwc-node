@@ -61,8 +61,8 @@ pub struct ChainStore {
 
 impl ChainStore {
 	/// Create new chain store
-	pub fn new(db_root: &str) -> Result<ChainStore, Error> {
-		let db = store::Store::new(db_root, None, Some(STORE_SUBPATH), None)?;
+	pub fn new(context_id: u32, db_root: &str) -> Result<ChainStore, Error> {
+		let db = store::Store::new(context_id, db_root, None, Some(STORE_SUBPATH), None)?;
 		Ok(ChainStore { db })
 	}
 
@@ -169,6 +169,11 @@ impl ChainStore {
 			db: self.db.batch_write()?,
 		})
 	}
+
+	/// Context id assigned to this store
+	pub fn get_context_id(&self) -> u32 {
+		self.db.get_context_id()
+	}
 }
 
 /// An atomic batch in which all changes can be committed all at once or
@@ -233,12 +238,19 @@ impl<'a> Batch<'a> {
 	pub fn save_block(&self, b: &Block) -> Result<(), Error> {
 		debug!(
 			"save_block: {} at {} ({} -> v{})",
-			b.header.hash(),
+			b.header.hash().unwrap_or(Hash::default()),
 			b.header.height,
 			b.inputs().version_str(),
 			self.db.protocol_version(),
 		);
-		self.db.put_ser(&to_key(BLOCK_PREFIX, b.hash())[..], b)?;
+		self.db.put_ser(
+			&to_key(
+				BLOCK_PREFIX,
+				b.hash()
+					.map_err(|e| Error::IOError(format!("Header hash calculation error, {}", e)))?,
+			)[..],
+			b,
+		)?;
 		Ok(())
 	}
 
@@ -314,9 +326,15 @@ impl<'a> Batch<'a> {
 		from_version: ProtocolVersion,
 		to_version: ProtocolVersion,
 	) -> Result<(), Error> {
+		let context_id = self.db.get_context_id();
 		let block: Option<Block> = self.db.get_with(key, move |_, mut v| {
-			ser::deserialize(&mut v, from_version, ser::DeserializationMode::default())
-				.map_err(From::from)
+			ser::deserialize(
+				&mut v,
+				from_version,
+				context_id,
+				ser::DeserializationMode::default(),
+			)
+			.map_err(From::from)
 		})?;
 		if let Some(block) = block {
 			self.db.put_ser_with_version(key, &block, to_version)?;
@@ -366,7 +384,9 @@ impl<'a> Batch<'a> {
 
 	/// Save block header to db.
 	pub fn save_block_header(&self, header: &BlockHeader) -> Result<(), Error> {
-		let hash = header.hash();
+		let hash = header
+			.hash()
+			.map_err(|e| Error::IOError(format!("Header hash calculation error, {}", e)))?;
 
 		// Store the header itself indexed by hash.
 		self.db
@@ -420,10 +440,16 @@ impl<'a> Batch<'a> {
 	pub fn output_pos_iter(&self) -> Result<impl Iterator<Item = (Vec<u8>, CommitPos)>, Error> {
 		let key = to_key(OUTPUT_POS_PREFIX, "");
 		let protocol_version = self.db.protocol_version();
+		let context_id = self.db.get_context_id();
 		self.db.iter(&key, move |k, mut v| {
-			ser::deserialize(&mut v, protocol_version, DeserializationMode::default())
-				.map(|pos| (k.to_vec(), pos))
-				.map_err(From::from)
+			ser::deserialize(
+				&mut v,
+				protocol_version,
+				context_id,
+				DeserializationMode::default(),
+			)
+			.map(|pos| (k.to_vec(), pos))
+			.map_err(From::from)
 		})
 	}
 
@@ -506,10 +532,16 @@ impl<'a> Batch<'a> {
 	/// Fallback to legacy block input bitmap from the db.
 	pub fn get_block_input_bitmap(&self, bh: &Hash) -> Result<Bitmap, Error> {
 		if let Ok(spent) = self.get_spent_index(bh) {
-			let bitmap = spent
-				.into_iter()
-				.map(|x| x.pos.try_into().unwrap())
-				.collect();
+			let mut bitmap = Bitmap::new();
+			for x in spent {
+				let pos = x.pos.try_into().map_err(|e| {
+					Error::OtherErr(format!(
+						"Invalid commit pos, spent index valie {:?}, {}",
+						x, e
+					))
+				})?;
+				bitmap.add(pos);
+			}
 			Ok(bitmap)
 		} else {
 			self.get_legacy_input_bitmap(bh)
@@ -554,9 +586,15 @@ impl<'a> Batch<'a> {
 	pub fn blocks_iter(&self) -> Result<impl Iterator<Item = Block>, Error> {
 		let key = to_key(BLOCK_PREFIX, "");
 		let protocol_version = self.db.protocol_version();
+		let context_id = self.db.get_context_id();
 		self.db.iter(&key, move |_, mut v| {
-			ser::deserialize(&mut v, protocol_version, DeserializationMode::default())
-				.map_err(From::from)
+			ser::deserialize(
+				&mut v,
+				protocol_version,
+				context_id,
+				DeserializationMode::default(),
+			)
+			.map_err(From::from)
 		})
 	}
 

@@ -16,7 +16,6 @@
 //! Build a block to mine: gathers transactions from the pool, assembles
 //! them into a block and returns it.
 
-use crate::api;
 use crate::chain;
 use crate::common::types::Error;
 use crate::core::core::{Output, TxKernel};
@@ -26,9 +25,11 @@ use crate::core::{consensus, core, global};
 use crate::keychain::{ExtKeychain, Identifier, Keychain};
 use crate::ServerTxPool;
 use chrono::prelude::{DateTime, Utc};
+use mwc_api::client::HttpClient;
 use mwc_util::secp::Secp256k1;
+use mwc_util::StopState;
 use rand::{thread_rng, Rng};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread;
@@ -74,46 +75,62 @@ pub fn get_block(
 	tx_pool: &ServerTxPool,
 	key_id: Option<Identifier>,
 	wallet_listener_url: Option<String>,
-) -> (core::Block, BlockFees) {
-	let wallet_retry_interval = 5;
+	client: &HttpClient,
+	stop_state: &Arc<StopState>,
+) -> Result<(core::Block, BlockFees), Error> {
+	let wallet_retry_interval_sec = 1;
 	// get the latest chain state and build a block on top of it
-	let mut result = build_block(chain, tx_pool, key_id.clone(), wallet_listener_url.clone());
-	while let Err(e) = result {
-		let mut new_key_id = key_id.to_owned();
-		match e {
-			self::Error::Chain(c) => match c {
-				chain::Error::DuplicateCommitment(_) => {
-					debug!(
+	let mut new_key_id = key_id.to_owned();
+	loop {
+		if stop_state.is_stopped() {
+			return Err(Error::General("Interrupted".into()));
+		}
+
+		match build_block(
+			chain,
+			tx_pool,
+			new_key_id.clone(),
+			wallet_listener_url.clone(),
+			client,
+		) {
+			Ok((block, fees)) => {
+				return Ok((block, fees));
+			}
+			Err(e) => {
+				// On error report the problem and keep trying forever
+				match e {
+					self::Error::Chain(c) => match c {
+						chain::Error::DuplicateCommitment(_) => {
+							debug!(
 						"Duplicate commit for potential coinbase detected. Trying next derivation."
 					);
-					// use the next available key to generate a different coinbase commitment
-					new_key_id = None;
+							// use the next available key to generate a different coinbase commitment
+							new_key_id = None;
+						}
+						_ => {
+							error!("Chain Error: {}", c);
+						}
+					},
+					self::Error::WalletComm(msg) => {
+						error!(
+							"Error building new block: Can't connect to wallet listener at {:?}; {}, will retry",
+							wallet_listener_url.as_ref().unwrap_or(&"BROKEN_URL".to_string()), msg
+						);
+						thread::sleep(Duration::from_secs(wallet_retry_interval_sec));
+					}
+					ae => {
+						warn!("Error building new block: {:?}. Retrying.", ae);
+					}
 				}
-				_ => {
-					error!("Chain Error: {}", c);
+
+				// only wait if we are still using the same key: a different coinbase commitment is unlikely
+				// to have duplication
+				if new_key_id.is_some() {
+					thread::sleep(Duration::from_millis(100));
 				}
-			},
-			self::Error::WalletComm(msg) => {
-				error!(
-					"Error building new block: Can't connect to wallet listener at {:?}; {}, will retry",
-					wallet_listener_url.as_ref().unwrap_or(&"BROKEN_URL".to_string()), msg
-				);
-				thread::sleep(Duration::from_secs(wallet_retry_interval));
-			}
-			ae => {
-				warn!("Error building new block: {:?}. Retrying.", ae);
 			}
 		}
-
-		// only wait if we are still using the same key: a different coinbase commitment is unlikely
-		// to have duplication
-		if new_key_id.is_some() {
-			thread::sleep(Duration::from_millis(100));
-		}
-
-		result = build_block(chain, tx_pool, new_key_id, wallet_listener_url.clone());
 	}
-	return result.unwrap();
 }
 
 /// Builds a new block with the chain head as previous and eligible
@@ -123,6 +140,7 @@ fn build_block(
 	tx_pool: &ServerTxPool,
 	key_id: Option<Identifier>,
 	wallet_listener_url: Option<String>,
+	client: &HttpClient,
 ) -> Result<(core::Block, BlockFees), Error> {
 	let head = chain.head_header()?;
 
@@ -136,14 +154,22 @@ fn build_block(
 	// Determine the difficulty our block should be at.
 	// Note: do not keep the difficulty_iter in scope (it has an active batch).
 	let mut cache_values = VecDeque::new();
-	let difficulty =
-		consensus::next_difficulty(head.height + 1, chain.difficulty_iter()?, &mut cache_values);
+	let difficulty = consensus::next_difficulty(
+		chain.get_context_id(),
+		head.height + 1,
+		chain.difficulty_iter()?,
+		&mut cache_values,
+	);
 
 	// Extract current "mineable" transactions from the pool.
 	// If this fails for *any* reason then fallback to an empty vec of txs.
 	// This will allow us to mine an "empty" block if the txpool is in an
 	// invalid (and unexpected) state.
-	let txs = match tx_pool.read().prepare_mineable_transactions(chain.secp()) {
+	let txs = match tx_pool
+		.read()
+		.unwrap_or_else(|e| e.into_inner())
+		.prepare_mineable_transactions(chain.secp())
+	{
 		Ok(txs) => txs,
 		Err(e) => {
 			error!(
@@ -164,8 +190,15 @@ fn build_block(
 		height,
 	};
 
-	let (output, kernel, block_fees) = get_coinbase(wallet_listener_url, block_fees, chain.secp())?;
+	let (output, kernel, block_fees) = get_coinbase(
+		chain.get_context_id(),
+		client,
+		wallet_listener_url,
+		block_fees,
+		chain.secp(),
+	)?;
 	let mut b = core::Block::from_reward(
+		chain.get_context_id(),
 		&head,
 		&txs,
 		output,
@@ -175,15 +208,17 @@ fn build_block(
 	)?;
 
 	// making sure we're not spending time mining a useless block
-	b.validate(&head.total_kernel_offset, chain.secp())?;
+	b.validate(
+		chain.get_context_id(),
+		&head.total_kernel_offset,
+		chain.secp(),
+	)?;
 
 	b.header.pow.nonce = thread_rng().gen();
 	b.header.pow.secondary_scaling = difficulty.secondary_scaling;
-	let ts = DateTime::from_timestamp(now_sec, 0);
-	if ts.is_none() {
-		return Err(Error::General("Utc::now into timestamp".into()));
-	}
-	b.header.timestamp = ts.unwrap().to_utc();
+	let ts = DateTime::from_timestamp(now_sec, 0)
+		.ok_or(Error::General("Utc::now into timestamp".into()))?;
+	b.header.timestamp = ts.to_utc();
 
 	debug!(
 		"Built new block with {} inputs and {} outputs, block difficulty: {}, cumulative difficulty {}",
@@ -222,15 +257,17 @@ fn build_block(
 /// Probably only want to do this when testing.
 ///
 fn burn_reward(
+	context_id: u32,
 	block_fees: BlockFees,
 	secp: &Secp256k1,
 ) -> Result<(core::Output, core::TxKernel, BlockFees), Error> {
 	warn!("Burning block fees: {:?}", block_fees);
-	let keychain = ExtKeychain::from_random_seed(global::is_floonet())?;
-	let key_id = ExtKeychain::derive_key_id(1, 1, 0, 0, 0);
+	let keychain = ExtKeychain::from_random_seed(global::is_floonet(context_id))?;
+	let key_id = ExtKeychain::derive_key_id(1, 1, 0, 0, 0)?;
 	let (out, kernel) = crate::core::libtx::reward::output(
+		context_id,
 		&keychain,
-		&ProofBuilder::new(&keychain),
+		&ProofBuilder::new(&keychain)?,
 		&key_id,
 		block_fees.fees,
 		false,
@@ -243,6 +280,8 @@ fn burn_reward(
 // Connect to the wallet listener and get coinbase.
 // Warning: If a wallet listener URL is not provided the reward will be "burnt"
 fn get_coinbase(
+	context_id: u32,
+	client: &HttpClient,
 	wallet_listener_url: Option<String>,
 	block_fees: BlockFees,
 	secp: &Secp256k1,
@@ -250,10 +289,10 @@ fn get_coinbase(
 	match wallet_listener_url {
 		None => {
 			// Burn it
-			return burn_reward(block_fees, secp);
+			return burn_reward(context_id, block_fees, secp);
 		}
 		Some(wallet_listener_url) => {
-			let res = create_coinbase(&wallet_listener_url, &block_fees)?;
+			let res = create_coinbase(client, &wallet_listener_url, &block_fees)?;
 			let output = res.output;
 			let kernel = res.kernel;
 			let key_id = res.key_id;
@@ -270,7 +309,11 @@ fn get_coinbase(
 
 /// Call the wallet API to create a coinbase output for the given block_fees.
 /// Will retry based on default "retry forever with backoff" behavior.
-fn create_coinbase(dest: &str, block_fees: &BlockFees) -> Result<CbData, Error> {
+fn create_coinbase(
+	client: &HttpClient,
+	dest: &str,
+	block_fees: &BlockFees,
+) -> Result<CbData, Error> {
 	let url = format!("{}/v2/foreign", dest);
 	let req_body = json!({
 		"jsonrpc": "2.0",
@@ -282,9 +325,7 @@ fn create_coinbase(dest: &str, block_fees: &BlockFees) -> Result<CbData, Error> 
 	});
 
 	trace!("Sending build_coinbase request: {}", req_body);
-	let req = api::client::create_post_request(url.as_str(), None, &req_body)?;
-	let timeout = api::client::TimeOut::default();
-	let res: String = api::client::send_request(req, timeout).map_err(|e| {
+	let res = client.post_request(&url, &req_body).map_err(|e| {
 		let report = format!(
 			"Failed to get coinbase from {}. Is the wallet listening? {}",
 			dest, e
@@ -293,8 +334,6 @@ fn create_coinbase(dest: &str, block_fees: &BlockFees) -> Result<CbData, Error> 
 		Error::WalletComm(report)
 	})?;
 
-	let res: Value = serde_json::from_str(&res)
-		.map_err(|e| Error::General(format!("Unable convert result to Json, {}", e)))?;
 	trace!("Response: {}", res);
 	if res["error"] != json!(null) {
 		let report = format!(

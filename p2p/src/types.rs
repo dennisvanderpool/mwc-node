@@ -16,6 +16,7 @@
 use crate::types::PeerAddr::Ip;
 use crate::types::PeerAddr::Onion;
 use std::convert::From;
+use std::ffi::CString;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -37,10 +38,12 @@ use crate::mwc_core::core::{OutputIdentifier, Segment, SegmentIdentifier, TxKern
 use crate::mwc_core::global;
 use crate::mwc_core::pow::Difficulty;
 use crate::mwc_core::ser::{self, ProtocolVersion, Readable, Reader, Writeable, Writer};
+use crate::tor::arti;
 use crate::util::secp::pedersen::RangeProof;
-use crate::util::RwLock;
 use mwc_chain::txhashset::Segmenter;
 use mwc_chain::types::HEADERS_PER_BATCH;
+use mwc_core::global::{get_chain_type, ChainTypes};
+use std::sync::RwLock;
 
 /// Maximum number of block headers a peer should ever send
 pub const MAX_BLOCK_HEADERS: u32 = HEADERS_PER_BATCH;
@@ -65,10 +68,13 @@ const PEER_MAX_INBOUND_COUNT: u32 = 128;
 const PEER_MAX_OUTBOUND_COUNT: u32 = 10;
 
 /// The min preferred outbound peer count
-const PEER_MIN_PREFERRED_OUTBOUND_COUNT: u32 = 8;
+const PEER_MIN_PREFERRED_OUTBOUND_COUNT_MAIN: u32 = 8;
+const PEER_MIN_PREFERRED_OUTBOUND_COUNT_FLOO: u32 = 3;
 
 /// During sync process we want to boost peers discovery.
-const PEER_BOOST_OUTBOUND_COUNT: u32 = 20;
+const PEER_BOOST_OUTBOUND_COUNT_MAIN: u32 = 20;
+/// Booost for floonet is much smaller, there are not many servers
+const PEER_BOOST_OUTBOUND_COUNT_FLOO: u32 = 8;
 
 /// The peer listener buffer count. Allows temporarily accepting more connections
 /// than allowed by PEER_MAX_INBOUND_COUNT to encourage network bootstrapping.
@@ -81,8 +87,8 @@ pub enum Error {
 	#[error("p2p Connection error, {0}")]
 	Connection(io::Error),
 	/// Header type does not match the expected message type
-	#[error("p2p bad message")]
-	BadMessage,
+	#[error("p2p bad message: {0}")]
+	BadMessage(String),
 	#[error("p2p unexpected message {0}")]
 	UnexpectedMessage(String),
 	#[error("p2p message Length error")]
@@ -115,6 +121,28 @@ pub enum Error {
 	Internal(String),
 	#[error("libp2p error: {0}")]
 	Libp2pError(String),
+	#[error("configuration error: {0}")]
+	ConfigError(String),
+	/// Tor Configuration Error
+	#[error("Tor Config Error: {0}")]
+	TorConfig(String),
+	/// Tor Process error
+	#[error("Tor Process Error: {0}")]
+	TorProcess(String),
+	/// Tor is not initialized
+	#[error("Tor is not initialized")]
+	TorNotInitialized,
+	/// Tor is not initialized
+	#[error("Tor is restarting")]
+	TorRestarting,
+	/// Tor Process error
+	#[error("Onion Service Error: {0}")]
+	TorOnionService(String),
+	/// Tor Connect error
+	#[error("Tor outbound connection error: {0}")]
+	TorConnect(String),
+	#[error("process is interrupted by request")]
+	Interrupted,
 }
 
 impl From<ser::Error> for Error {
@@ -204,6 +232,17 @@ impl Readable for PeerAddr {
 			// '2' is used for onion addresses now
 			let oa = reader.read_bytes_len_prefix()?;
 			let onion_address = String::from_utf8(oa).unwrap_or("".to_string());
+			if !arti::is_valid_onion_v3(onion_address.as_str()) {
+				return Err(ser::Error::CorruptedData(format!(
+					"Invalid onion address string {}",
+					onion_address
+				)));
+			}
+			if CString::new(onion_address.as_str()).is_err() {
+				return Err(ser::Error::CorruptedData(
+					"onion_address contains NUL".into(),
+				));
+			}
 			Ok(PeerAddr::Onion(onion_address))
 		}
 	}
@@ -298,23 +337,30 @@ impl std::fmt::Display for PeerAddr {
 impl PeerAddr {
 	/// Convenient way of constructing a new peer_addr from an ip_addr
 	/// defaults to port 3414 on mainnet and 13414 on floonet.
-	pub fn from_ip(addr: IpAddr) -> PeerAddr {
-		let port = if global::is_floonet() { 13414 } else { 3414 };
+	pub fn from_ip(context_id: u32, addr: IpAddr) -> PeerAddr {
+		let port = if global::is_floonet(context_id) {
+			13414
+		} else {
+			3414
+		};
 		PeerAddr::Ip(SocketAddr::new(addr, port))
 	}
 
 	pub fn from_str(addr: &str) -> PeerAddr {
 		let socket_addr = SocketAddr::from_str(addr);
-		if socket_addr.is_err() {
-			let socket_addrs = addr.to_socket_addrs();
-			if socket_addrs.is_ok() {
-				let vec: Vec<SocketAddr> = socket_addrs.unwrap().collect();
-				PeerAddr::Ip(vec[0])
-			} else {
-				PeerAddr::Onion(addr.to_string())
+		match socket_addr {
+			Ok(socket_addr) => PeerAddr::Ip(socket_addr),
+			Err(_) => {
+				let socket_addrs = addr.to_socket_addrs();
+
+				match socket_addrs {
+					Ok(socket_addrs) => {
+						let vec: Vec<SocketAddr> = socket_addrs.collect();
+						PeerAddr::Ip(vec[0])
+					}
+					Err(_) => PeerAddr::Onion(addr.to_string()),
+				}
 			}
-		} else {
-			PeerAddr::Ip(socket_addr.unwrap())
 		}
 	}
 
@@ -361,10 +407,76 @@ impl PeerAddr {
 	}
 }
 
+/// Type for Tor Configuration
+#[derive(Debug, Clone, Serialize, serde_derive::Deserialize, PartialEq)]
+pub struct TorConfig {
+	/// Whether to start tor listener on listener startup (default true)
+	pub tor_enabled: Option<bool>,
+	/// The port for the tor socks proxy to bind to
+	pub socks_port: Option<u16>,
+	/// Tor running externally (default false)
+	pub tor_external: Option<bool>,
+	/// Onion address to use, only applicable with external tor
+	pub onion_address: Option<String>,
+	/// alternative webtunnel bridge. In not specified, the community bridges might be used
+	pub webtunnel_bridge: Option<String>,
+}
+
+impl Default for TorConfig {
+	fn default() -> TorConfig {
+		TorConfig {
+			tor_enabled: None,
+			tor_external: None,
+			socks_port: Some(51234),
+			onion_address: None,
+			webtunnel_bridge: None,
+		}
+	}
+}
+
+impl TorConfig {
+	pub fn no_tor_config() -> Self {
+		TorConfig {
+			tor_enabled: Some(false),
+			socks_port: None,
+			tor_external: None,
+			onion_address: None,
+			webtunnel_bridge: None,
+		}
+	}
+
+	pub fn arti_tor_config() -> Self {
+		TorConfig {
+			tor_enabled: Some(true),
+			socks_port: None,
+			tor_external: Some(false),
+			onion_address: None,
+			webtunnel_bridge: None,
+		}
+	}
+	/// If tor service is enabled. Default: true
+	pub fn is_tor_enabled(&self) -> bool {
+		self.tor_enabled.unwrap_or(true)
+	}
+
+	/// If tor running as external service
+	pub fn is_tor_internal_arti(&self) -> bool {
+		self.is_tor_enabled() && !self.tor_external.unwrap_or(false)
+	}
+
+	/// If tor running as external service
+	pub fn is_tor_external(&self) -> bool {
+		self.is_tor_enabled() && self.tor_external.unwrap_or(false)
+	}
+
+	pub fn need_start_arti(&self) -> bool {
+		self.is_tor_enabled() && !self.is_tor_external()
+	}
+}
+
 /// Configuration for the peer-to-peer server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct P2PConfig {
-	pub host: IpAddr,
 	pub port: u16,
 
 	/// Method used to get the list of seed nodes for initial bootstrap.
@@ -392,14 +504,15 @@ pub struct P2PConfig {
 	pub peer_listener_buffer_count: Option<u32>,
 
 	pub dandelion_peer: Option<PeerAddr>,
+
+	/// Expanded key (for seed nodes). The key to generate the onion service
+	pub onion_expanded_key: Option<String>,
 }
 
 /// Default address for peer-to-peer connections.
 impl Default for P2PConfig {
 	fn default() -> P2PConfig {
-		let ipaddr = "0.0.0.0".parse().unwrap();
 		P2PConfig {
-			host: ipaddr,
 			port: 3414,
 			seeding_type: Seeding::default(),
 			seeds: None,
@@ -412,6 +525,7 @@ impl Default for P2PConfig {
 			peer_min_preferred_outbound_count: None,
 			peer_listener_buffer_count: None,
 			dandelion_peer: None,
+			onion_expanded_key: None,
 		}
 	}
 }
@@ -438,7 +552,7 @@ impl P2PConfig {
 	/// return maximum outbound peer connections count
 	pub fn peer_max_outbound_count(&self, peers_sync_mode: bool) -> u32 {
 		if peers_sync_mode {
-			PEER_BOOST_OUTBOUND_COUNT
+			PEER_BOOST_OUTBOUND_COUNT_MAIN + PEER_MIN_PREFERRED_OUTBOUND_COUNT_MAIN
 		} else {
 			match self.peer_max_outbound_count {
 				Some(n) => n,
@@ -448,13 +562,19 @@ impl P2PConfig {
 	}
 
 	/// return minimum preferred outbound peer count
-	pub fn peer_min_preferred_outbound_count(&self, peers_sync_mode: bool) -> u32 {
+	pub fn peer_min_preferred_outbound_count(&self, context_id: u32, peers_sync_mode: bool) -> u32 {
 		if peers_sync_mode {
-			PEER_BOOST_OUTBOUND_COUNT
+			match get_chain_type(context_id) {
+				ChainTypes::Mainnet => PEER_BOOST_OUTBOUND_COUNT_MAIN,
+				_ => PEER_BOOST_OUTBOUND_COUNT_FLOO,
+			}
 		} else {
 			match self.peer_min_preferred_outbound_count {
 				Some(n) => n,
-				None => PEER_MIN_PREFERRED_OUTBOUND_COUNT,
+				None => match get_chain_type(context_id) {
+					ChainTypes::Mainnet => PEER_MIN_PREFERRED_OUTBOUND_COUNT_MAIN,
+					_ => PEER_MIN_PREFERRED_OUTBOUND_COUNT_FLOO,
+				},
 			}
 		}
 	}
@@ -564,6 +684,50 @@ enum_from_primitive! {
 }
 
 #[derive(Clone, Debug)]
+pub struct PeerAdvertised {
+	pub addr: PeerAddr,
+	last_advertised_ts: i64,
+	last_checked_ts: i64,
+	chunk_size: usize,
+}
+
+impl PeerAdvertised {
+	pub fn new(addr: PeerAddr, chunk_size: usize, now: i64) -> Self {
+		PeerAdvertised {
+			addr,
+			last_advertised_ts: now,
+			last_checked_ts: -1,
+			chunk_size,
+		}
+	}
+
+	/// Rank of that peer. Bigger is better
+	pub fn calc_rank(&self) -> i64 {
+		if self.last_checked_ts <= 0 {
+			return self.last_advertised_ts / self.chunk_size as i64;
+		}
+		-self.last_checked_ts
+	}
+
+	pub fn get_last_advertised_ts(&self) -> i64 {
+		self.last_advertised_ts
+	}
+
+	pub fn set_checked(&mut self, now: i64) {
+		self.last_checked_ts = now;
+	}
+
+	pub fn reset_checked(&mut self) {
+		self.last_checked_ts = -1;
+	}
+
+	pub fn set_advertised(&mut self, chunk_size: usize, now: i64) {
+		self.last_advertised_ts = now;
+		self.chunk_size = std::cmp::min(chunk_size, self.chunk_size);
+	}
+}
+
+#[derive(Clone, Debug)]
 pub struct PeerLiveInfo {
 	pub total_difficulty: Difficulty,
 	pub height: u64,
@@ -599,7 +763,10 @@ impl PeerLiveInfo {
 impl PeerInfo {
 	/// The current total_difficulty of the peer.
 	pub fn total_difficulty(&self) -> Difficulty {
-		self.live_info.read().total_difficulty
+		self.live_info
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.total_difficulty
 	}
 
 	pub fn is_outbound(&self) -> bool {
@@ -612,23 +779,32 @@ impl PeerInfo {
 
 	/// The current height of the peer.
 	pub fn height(&self) -> u64 {
-		self.live_info.read().height
+		self.live_info
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.height
 	}
 
 	/// Time of last_seen for this peer (via ping/pong).
 	pub fn last_seen(&self) -> DateTime<Utc> {
-		self.live_info.read().last_seen
+		self.live_info
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.last_seen
 	}
 
 	/// Time of first_seen for this peer.
 	pub fn first_seen(&self) -> DateTime<Utc> {
-		self.live_info.read().first_seen
+		self.live_info
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.first_seen
 	}
 
 	/// Update the total_difficulty, height and last_seen of the peer.
 	/// Takes a write lock on the live_info.
 	pub fn update(&self, height: u64, total_difficulty: Difficulty) {
-		let mut live_info = self.live_info.write();
+		let mut live_info = self.live_info.write().unwrap_or_else(|e| e.into_inner());
 		if total_difficulty != live_info.total_difficulty {
 			live_info.stuck_detector = Utc::now();
 		}
@@ -648,6 +824,7 @@ pub struct PeerInfoDisplayLegacy {
 	pub direction: Direction,
 	pub total_difficulty: Difficulty,
 	pub height: u64,
+	pub last_seen: u32, // last seen seconds ago
 }
 
 /// Flatten out a PeerInfo and nested PeerLiveInfo (taking a read lock on it)
@@ -661,10 +838,17 @@ pub struct PeerInfoDisplay {
 	pub direction: Direction,
 	pub total_difficulty: Difficulty,
 	pub height: u64,
+	pub last_seen: u32, // last seen seconds ago
 }
 
 impl From<PeerInfo> for PeerInfoDisplay {
 	fn from(info: PeerInfo) -> PeerInfoDisplay {
+		let peer_last_seen = info
+			.live_info
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.last_seen;
+		let last_seen = (Utc::now() - peer_last_seen).num_seconds() as u32;
 		PeerInfoDisplay {
 			capabilities: info.capabilities,
 			user_agent: info.user_agent.clone(),
@@ -673,8 +857,23 @@ impl From<PeerInfo> for PeerInfoDisplay {
 			direction: info.direction,
 			total_difficulty: info.total_difficulty(),
 			height: info.height(),
+			last_seen,
 		}
 	}
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProcessStatus {
+	/// How long this process is running
+	pub process_running_time: u64,
+	/// How long arti is running
+	pub tor_online_time: u64,
+	/// This host CPU usage, percentage
+	pub host_cpu_usage: f64,
+	/// This host memory usage, percentage
+	pub host_ram_usage: f64,
+	/// This host swap usage, percantage
+	pub host_swap_usage: f64,
 }
 
 /// The full txhashset data along with indexes required for a consumer to
@@ -764,11 +963,11 @@ pub trait ChainAdapter: Sync + Send {
 	fn txhashset_archive_header(&self) -> Result<core::BlockHeader, chain::Error>;
 
 	/// Get the Grin specific tmp dir
-	fn get_tmp_dir(&self) -> PathBuf;
+	fn get_tmp_dir(&self) -> Result<PathBuf, chain::Error>;
 
 	/// Get a tmp file path in above specific tmp dir (create tmp dir if not exist)
 	/// Delete file if tmp file already exists
-	fn get_tmpfile_pathname(&self, tmpfile_name: String) -> PathBuf;
+	fn get_tmpfile_pathname(&self, tmpfile_name: String) -> Result<PathBuf, chain::Error>;
 
 	/// For MWC handshake we need to have a segmenter ready with output bitmap ready and commited.
 	fn prepare_segmenter(&self) -> Result<Segmenter, chain::Error>;

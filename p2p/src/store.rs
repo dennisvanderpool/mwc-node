@@ -17,12 +17,12 @@
 
 use chrono::Utc;
 use num::FromPrimitive;
-use rand::thread_rng;
+use rand::{thread_rng, Rng};
+use std::ffi::CString;
 
 use crate::mwc_core::ser::{self, DeserializationMode, Readable, Reader, Writeable, Writer};
 use crate::types::{Capabilities, PeerAddr, ReasonForBan};
 use mwc_store::{self, option_to_not_found, to_key, Error};
-use mwc_util::secp::rand::Rng;
 
 const DB_NAME: &str = "peerV2";
 const STORE_SUBPATH: &str = "peers";
@@ -98,6 +98,13 @@ impl Readable for PeerData {
 
 		let user_agent = String::from_utf8(ua)
 			.map_err(|e| ser::Error::CorruptedData(format!("Fail to read user agent, {}", e)))?;
+
+		if CString::new(user_agent.as_str()).is_err() {
+			return Err(ser::Error::CorruptedData(
+				"PeerData.user_agent contains NUL".into(),
+			));
+		}
+
 		let capabilities = Capabilities::from_bits_truncate(capab);
 		let ban_reason = ReasonForBan::from_i32(br).ok_or(ser::Error::CorruptedData(
 			"Unable to read PeerData ban reason".to_string(),
@@ -127,8 +134,14 @@ pub struct PeerStore {
 
 impl PeerStore {
 	/// Instantiates a new peer store under the provided root path.
-	pub fn new(db_root: &str) -> Result<PeerStore, Error> {
-		let db = mwc_store::Store::new(db_root, Some(DB_NAME), Some(STORE_SUBPATH), None)?;
+	pub fn new(context_id: u32, db_root: &str) -> Result<PeerStore, Error> {
+		let db = mwc_store::Store::new(
+			context_id,
+			db_root,
+			Some(DB_NAME),
+			Some(STORE_SUBPATH),
+			None,
+		)?;
 		Ok(PeerStore { db: db })
 	}
 
@@ -194,12 +207,26 @@ impl PeerStore {
 	}
 
 	/// Iterator over all known peers.
-	pub fn peers_iter(&self) -> Result<impl Iterator<Item = PeerData>, Error> {
+	pub fn peers_iter(&self) -> Result<impl Iterator<Item = PeerData> + '_, Error> {
 		let key = to_key(PEER_PREFIX, "");
 		let protocol_version = self.db.protocol_version();
-		self.db.iter(&key, move |_, mut v| {
-			ser::deserialize(&mut v, protocol_version, DeserializationMode::default())
-				.map_err(From::from)
+		let context_id = self.db.get_context_id();
+		let db = &self.db;
+		self.db.iter(&key, move |k, mut v| {
+			let res = ser::deserialize(
+				&mut v,
+				protocol_version,
+				context_id,
+				DeserializationMode::default(),
+			);
+			if res.is_err() {
+				if let Ok(batch) = db.batch_write() {
+					if batch.delete(k).is_ok() {
+						let _ = batch.commit();
+					}
+				}
+			}
+			res.map_err(From::from)
 		})
 	}
 
@@ -236,18 +263,43 @@ impl PeerStore {
 		batch.commit()
 	}
 
+	pub fn update_stopping_healty_state(&self, peer_addr: &PeerAddr) -> Result<(), Error> {
+		let batch = self.db.batch_write()?;
+
+		let mut peer = option_to_not_found(
+			batch.get_ser::<PeerData>(&peer_key(peer_addr)[..], None),
+			|| format!("Peer at address: {}", peer_addr),
+		)?;
+
+		peer.flags = State::Healthy;
+		peer.last_connected = Utc::now().timestamp();
+
+		batch.put_ser(&peer_key(peer_addr)[..], &peer)?;
+		batch.commit()
+	}
+
 	/// Deletes peers from the storage that satisfy some condition `predicate`
-	pub fn delete_peers<F>(&self, predicate: F) -> Result<(), Error>
+	/// Delete peer chances is needed because we really don't want to
+	pub fn delete_peers<F>(&self, delete_peer_chances: u32, predicate: F) -> Result<(), Error>
 	where
 		F: Fn(&PeerData) -> bool,
 	{
 		let mut to_remove = vec![];
-
+		let mut candidates = 0;
 		for x in self.peers_iter()? {
 			if predicate(&x) {
-				to_remove.push(x)
+				candidates += 1;
+				if rand::thread_rng().gen_range(0, delete_peer_chances) == 0 {
+					to_remove.push(x)
+				}
 			}
 		}
+
+		info!(
+			"Removed peers from the cache storage: {} from {}",
+			to_remove.len(),
+			candidates
+		);
 
 		// Delete peers in single batch
 		if !to_remove.is_empty() {
@@ -261,6 +313,11 @@ impl PeerStore {
 		}
 
 		Ok(())
+	}
+
+	/// Context Id that defines the network
+	pub fn get_context_id(&self) -> u32 {
+		self.db.get_context_id()
 	}
 }
 

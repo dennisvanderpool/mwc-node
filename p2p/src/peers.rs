@@ -13,11 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::util::RwLock;
-use std::cmp;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::RwLock;
+use std::{cmp, mem};
 
 use rand::prelude::*;
 
@@ -32,58 +32,58 @@ use crate::mwc_core::pow::Difficulty;
 use crate::peer::Peer;
 use crate::store::{PeerData, PeerStore, State};
 use crate::types::{
-	Capabilities, ChainAdapter, Error, NetAdapter, P2PConfig, PeerAddr, PeerInfo, ReasonForBan,
-	TxHashSetRead, MAX_PEER_ADDRS,
+	Capabilities, ChainAdapter, Error, NetAdapter, P2PConfig, PeerAddr, PeerAdvertised, PeerInfo,
+	ReasonForBan, TxHashSetRead, MAX_PEER_ADDRS,
 };
 use crate::util::secp::pedersen::RangeProof;
 use chrono::prelude::*;
 use chrono::Duration;
 use mwc_chain::txhashset::Segmenter;
-use mwc_util::StopState;
-
-const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct PeersCapabilities {
 	capabilities: Capabilities,
 	time: DateTime<Utc>,
 }
 
+// 10 minutes is should be enough for historical data
+const ADVERTISED_PEERS_HISTORY: i64 = 600;
+
 pub struct Peers {
 	pub adapter: Arc<dyn ChainAdapter>,
 	store: PeerStore,
 	peers: RwLock<HashMap<PeerAddr, Arc<Peer>>>,
+	last_add_peer_timestamp: RwLock<i64>,
 	config: P2PConfig,
-	stop_state: Arc<StopState>,
 	boost_peers_capabilities: RwLock<PeersCapabilities>,
 	excluded_peers: Arc<RwLock<HashSet<PeerAddr>>>,
 	out_peers_failures: Arc<RwLock<HashMap<PeerAddr, u32>>>,
+	advertised_peers: Arc<RwLock<HashMap<PeerAddr, PeerAdvertised>>>,
 }
 
 impl Peers {
-	pub fn new(
-		store: PeerStore,
-		adapter: Arc<dyn ChainAdapter>,
-		config: P2PConfig,
-		stop_state: Arc<StopState>,
-	) -> Peers {
+	pub fn new(store: PeerStore, adapter: Arc<dyn ChainAdapter>, config: &P2PConfig) -> Peers {
 		Peers {
 			adapter,
 			store,
-			config,
+			config: config.clone(),
 			peers: RwLock::new(HashMap::new()),
-			stop_state,
+			last_add_peer_timestamp: RwLock::new(0),
 			boost_peers_capabilities: RwLock::new(PeersCapabilities {
 				capabilities: Capabilities::UNKNOWN,
 				time: DateTime::default(),
 			}),
 			excluded_peers: Arc::new(RwLock::new(HashSet::new())),
 			out_peers_failures: Arc::new(RwLock::new(HashMap::new())),
+			advertised_peers: Arc::new(RwLock::new(HashMap::new())),
 		}
 	}
 
 	/// Mark those peers as excluded, so the will never be in 'connected' list
 	pub fn set_excluded_peers(&self, peers: &Vec<PeerAddr>) {
-		let mut excluded_peers = self.excluded_peers.write();
+		let mut excluded_peers = self
+			.excluded_peers
+			.write()
+			.unwrap_or_else(|e| e.into_inner());
 		excluded_peers.clear();
 		for p in peers {
 			excluded_peers.insert(p.clone());
@@ -91,7 +91,10 @@ impl Peers {
 	}
 
 	pub fn set_boost_peers_capabilities(&self, boost_peers_capabilities: Capabilities) {
-		let mut bpc = self.boost_peers_capabilities.write();
+		let mut bpc = self
+			.boost_peers_capabilities
+			.write()
+			.unwrap_or_else(|e| e.into_inner());
 		if bpc.capabilities != boost_peers_capabilities {
 			*bpc = PeersCapabilities {
 				capabilities: boost_peers_capabilities,
@@ -102,7 +105,10 @@ impl Peers {
 
 	/// Boosting required fast peers num increasing, so it is limited by time
 	pub fn is_boosting_mode(&self) -> bool {
-		let boost_peers_capabilities = self.boost_peers_capabilities.read();
+		let boost_peers_capabilities = self
+			.boost_peers_capabilities
+			.read()
+			.unwrap_or_else(|e| e.into_inner());
 		if boost_peers_capabilities.capabilities == Capabilities::UNKNOWN {
 			return false;
 		}
@@ -115,15 +121,16 @@ impl Peers {
 	}
 
 	pub fn get_boost_peers_capabilities(&self) -> Capabilities {
-		self.boost_peers_capabilities.read().capabilities.clone()
+		self.boost_peers_capabilities
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.capabilities
+			.clone()
 	}
 
 	/// Number of peers that already has connection. The total number of connections needs tobe be limited
 	pub fn get_number_connected_peers(&self) -> usize {
-		match self.peers.try_read_for(LOCK_TIMEOUT) {
-			Some(peers) => peers.len(),
-			None => 0,
-		}
+		self.peers.read().unwrap_or_else(|e| e.into_inner()).len()
 	}
 
 	/// Adds the peer to our internal peer mapping. Note that the peer is still
@@ -131,11 +138,6 @@ impl Peers {
 	pub fn add_connected(&self, peer: Arc<Peer>) -> Result<(), Error> {
 		let peer_data: PeerData;
 		{
-			// Scope for peers vector lock - dont hold the peers lock while adding to lmdb
-			let mut peers = self.peers.try_write_for(LOCK_TIMEOUT).ok_or_else(|| {
-				error!("add_connected: failed to get peers lock");
-				Error::Timeout
-			})?;
 			peer_data = PeerData {
 				addr: peer.info.addr.clone(),
 				capabilities: peer.info.capabilities,
@@ -146,7 +148,15 @@ impl Peers {
 				last_connected: Utc::now().timestamp(),
 			};
 			info!("Adding newly connected Healthy peer {}.", peer_data.addr);
-			peers.insert(peer_data.addr.clone(), peer);
+			// Reset success outbound counter, so seed thread can boost peers connections if needed
+			if peer.info.is_outbound() {
+				self.reset_last_peer_add_timestamp();
+			}
+			// Scope for peers vector lock - dont hold the peers lock while adding to lmdb
+			self.peers
+				.write()
+				.unwrap_or_else(|e| e.into_inner())
+				.insert(peer_data.addr.clone(), peer);
 		}
 		if let Err(e) = self.save_peer(&peer_data) {
 			error!("Could not save connected peer address: {:?}", e);
@@ -154,17 +164,44 @@ impl Peers {
 		Ok(())
 	}
 
+	/// Reset the last added time, so we could start counting non active time
+	pub fn reset_last_peer_add_timestamp(&self) {
+		*self
+			.last_add_peer_timestamp
+			.write()
+			.unwrap_or_else(|e| e.into_inner()) = Utc::now().timestamp();
+	}
+
+	/// Time of last added peer
+	pub fn get_last_peer_add_timestamp(&self) -> i64 {
+		*self
+			.last_add_peer_timestamp
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+	}
+
 	/// Add a peer as banned to block future connections, usually due to failed
 	/// handshake
 	pub fn add_banned(&self, addr: PeerAddr, ban_reason: ReasonForBan) -> Result<(), Error> {
-		let peer_data = PeerData {
-			addr: addr.clone(),
-			capabilities: Capabilities::UNKNOWN,
-			user_agent: "".to_string(),
-			flags: State::Banned,
-			last_banned: Utc::now().timestamp(),
-			ban_reason,
-			last_connected: Utc::now().timestamp(),
+		let peer_data = match self.get_peer(&addr) {
+			Ok(peer) => PeerData {
+				addr: addr.clone(),
+				capabilities: peer.capabilities,
+				user_agent: peer.user_agent,
+				flags: State::Banned,
+				last_banned: Utc::now().timestamp(),
+				ban_reason,
+				last_connected: peer.last_connected,
+			},
+			Err(_) => PeerData {
+				addr: addr.clone(),
+				capabilities: Capabilities::UNKNOWN,
+				user_agent: "".to_string(),
+				flags: State::Banned,
+				last_banned: Utc::now().timestamp(),
+				ban_reason,
+				last_connected: Utc::now().timestamp(),
+			},
 		};
 		info!("Banning peer {}, ban_reason={:?}", addr, ban_reason);
 		self.save_peer(&peer_data)
@@ -174,33 +211,30 @@ impl Peers {
 	/// We try to get the read lock but if we experience contention
 	/// and this attempt fails then return an error allowing the caller
 	/// to decide how best to handle this.
-	pub fn is_known(&self, addr: &PeerAddr) -> Result<bool, Error> {
-		let peers = self.peers.try_read_for(LOCK_TIMEOUT).ok_or_else(|| {
-			error!("is_known: failed to get peers lock");
-			Error::Internal("is_known: failed to get peers lock".to_string())
-		})?;
-		Ok(peers.contains_key(addr))
+	pub fn is_known(&self, addr: &PeerAddr) -> bool {
+		self.peers
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.contains_key(addr)
 	}
 
 	/// Iterator over our current peers.
 	/// This allows us to hide try_read_for() behind a cleaner interface.
 	/// PeersIter lets us chain various adaptors for convenience.
 	pub fn iter(&self) -> PeersIter<impl Iterator<Item = Arc<Peer>>> {
-		let excluded_peers = self.excluded_peers.read();
-		let peers = match self.peers.try_read_for(LOCK_TIMEOUT) {
-			Some(peers) => peers
-				.values()
-				.cloned()
-				.filter(|p| !excluded_peers.contains(&p.info.addr))
-				.collect(),
-			None => {
-				if !self.stop_state.is_stopped() {
-					// When stopped, peers access is locked by stopped thread
-					error!("connected_peers: failed to get peers lock");
-				}
-				vec![]
-			}
-		};
+		let excluded_peers = self
+			.excluded_peers
+			.read()
+			.unwrap_or_else(|e| e.into_inner());
+		let peers: Vec<Arc<Peer>> = self
+			.peers
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.values()
+			.filter(|p| !excluded_peers.contains(&p.info.addr))
+			.cloned()
+			.collect();
+
 		PeersIter {
 			iter: peers.into_iter(),
 		}
@@ -242,11 +276,10 @@ impl Peers {
 				peer.send_ban_reason(ban_reason)?;
 				peer.set_banned();
 				peer.stop();
-				let mut peers = self.peers.try_write_for(LOCK_TIMEOUT).ok_or_else(|| {
-					error!("ban_peer: failed to get peers lock");
-					Error::PeerException("ban_peer: failed to get peers lock".to_string())
-				})?;
-				peers.remove(&peer.info.addr);
+				self.peers
+					.write()
+					.unwrap_or_else(|e| e.into_inner())
+					.remove(&peer.info.addr);
 				Ok(())
 			}
 			None => Err(Error::PeerNotFound),
@@ -280,16 +313,12 @@ impl Peers {
 						"Error sending {:?} to peer {:?}: {:?}",
 						obj_name, &p.info.addr, e
 					);
-
-					let mut peers = match self.peers.try_write_for(LOCK_TIMEOUT) {
-						Some(peers) => peers,
-						None => {
-							error!("broadcast: failed to get peers lock");
-							break;
-						}
-					};
+					self.peers
+						.write()
+						.unwrap_or_else(|e| e.into_inner())
+						.remove(&p.info.addr);
+					self.update_stop_healthy_state(&p.info.addr);
 					p.stop();
-					peers.remove(&p.info.addr);
 				}
 			}
 		}
@@ -302,7 +331,7 @@ impl Peers {
 		let count = self.broadcast("compact block", |p| p.send_compact_block(b));
 		debug!(
 			"broadcast_compact_block: {}, {} at {}, to {} peers, done.",
-			b.hash(),
+			b.hash().unwrap_or(Hash::default()),
 			b.header.pow.total_difficulty,
 			b.header.height,
 			count,
@@ -316,7 +345,7 @@ impl Peers {
 		let count = self.broadcast("header", |p| p.send_header(bh));
 		debug!(
 			"broadcast_header: {}, {} at {}, to {} peers, done.",
-			bh.hash(),
+			bh.hash().unwrap_or(Hash::default()),
 			bh.pow.total_difficulty,
 			bh.height,
 			count,
@@ -341,7 +370,7 @@ impl Peers {
 		}
 		debug!(
 			"broadcast_transaction: {} to {} peers, done.",
-			tx.hash(),
+			tx.hash().unwrap_or(Hash::default()),
 			count,
 		);
 	}
@@ -352,21 +381,18 @@ impl Peers {
 		for p in self.iter().connected() {
 			if let Err(e) = p.send_ping(total_difficulty, height) {
 				debug!("Error pinging peer {:?}: {:?}", &p.info.addr, e);
-				let mut peers = match self.peers.try_write_for(LOCK_TIMEOUT) {
-					Some(peers) => peers,
-					None => {
-						error!("check_all: failed to get peers lock");
-						break;
-					}
-				};
+				self.peers
+					.write()
+					.unwrap_or_else(|e| e.into_inner())
+					.remove(&p.info.addr);
+				self.update_stop_healthy_state(&p.info.addr);
 				p.stop();
-				peers.remove(&p.info.addr);
 			}
 		}
 	}
 
 	/// Iterator over all peers we know about (stored in our db).
-	pub fn peer_data_iter(&self) -> Result<impl Iterator<Item = PeerData>, Error> {
+	pub fn peer_data_iter(&self) -> Result<impl Iterator<Item = PeerData> + use<'_>, Error> {
 		self.store.peers_iter().map_err(From::from)
 	}
 
@@ -430,6 +456,17 @@ impl Peers {
 			.map_err(From::from)
 	}
 
+	/// Updates the state of a peer in store
+	pub fn update_stop_healthy_state(&self, peer_addr: &PeerAddr) {
+		match self.store.update_stopping_healty_state(peer_addr) {
+			Ok(()) => {}
+			Err(e) => error!(
+				"Failed to update Healty state for peer {}, {}",
+				peer_addr, e
+			),
+		}
+	}
+
 	/// Iterate over the peer list and prune all peers we have
 	/// lost connection to or have been deemed problematic.
 	/// Also avoid connected peer count getting too high.
@@ -455,8 +492,18 @@ impl Peers {
 					info!("clean_peers {:?}, not connected", peer.info.addr);
 					rm.push(peer.info.addr.clone());
 				} else if peer.is_abusive() {
-					let received = peer.tracker().received_bytes.read().count_per_min();
-					let sent = peer.tracker().sent_bytes.read().count_per_min();
+					let received = peer
+						.tracker()
+						.received_bytes
+						.read()
+						.unwrap_or_else(|e| e.into_inner())
+						.count_per_min();
+					let sent = peer
+						.tracker()
+						.sent_bytes
+						.read()
+						.unwrap_or_else(|e| e.into_inner())
+						.count_per_min();
 					info!(
 						"clean_peers {:?}, abusive ({} sent, {} recv)",
 						peer.info.addr, sent, received,
@@ -464,16 +511,21 @@ impl Peers {
 					let _ = self.update_state(&peer.info.addr, State::Banned);
 					rm.push(peer.info.addr.clone());
 				} else {
-					let (stuck, diff) = peer.is_stuck();
-					match self.adapter.total_difficulty() {
-						Ok(total_difficulty) => {
-							if stuck && diff < total_difficulty {
-								info!("clean_peers {:?}, stuck peer", peer.info.addr);
-								let _ = self.update_state(&peer.info.addr, State::Defunct);
-								rm.push(peer.info.addr.clone());
-							}
+					let (stuck, diff, dead_ping) = peer.is_stuck();
+					let stuck_peer = match self.adapter.total_difficulty() {
+						Ok(total_difficulty) => stuck && diff < total_difficulty,
+						Err(e) => {
+							error!("failed to get total difficulty: {:?}", e);
+							false
 						}
-						Err(e) => error!("failed to get total difficulty: {:?}", e),
+					};
+					if dead_ping || stuck_peer {
+						info!(
+							"clean_peers {:?}, dead ping: {} stuck peer: {}",
+							peer.info.addr, dead_ping, stuck_peer
+						);
+						let _ = self.update_state(&peer.info.addr, State::Defunct);
+						rm.push(peer.info.addr.clone());
 					}
 				}
 			}
@@ -513,7 +565,10 @@ impl Peers {
 			.total_difficulty()
 			.unwrap_or(Difficulty::zero());
 		let my_height = self.adapter.total_height().unwrap_or(0);
-		let mut out_peers_failures = self.out_peers_failures.write();
+		let mut out_peers_failures = self
+			.out_peers_failures
+			.write()
+			.unwrap_or_else(|e| e.into_inner());
 		let mut next_failures = HashMap::new();
 
 		let mut peer_infos: Vec<PeerInfo> = outbound_peers()
@@ -529,7 +584,7 @@ impl Peers {
 				&& peer.total_difficulty() < my_difficulty
 			{
 				let fail_counter = out_peers_failures.get(&peer.addr).cloned().unwrap_or(0) + 1;
-				if fail_counter >= 3 {
+				if fail_counter >= 5 {
 					info!(
 						"Requesting disconnect for outband peer {:?} because of low performance",
 						peer.addr
@@ -543,7 +598,7 @@ impl Peers {
 
 		excess_outgoing_count = excess_outgoing_count.saturating_sub(rm.len() - rm_sz0);
 		if excess_outgoing_count > 0 {
-			let my_base_fee = global::get_accept_fee_base();
+			let my_base_fee = global::get_accept_fee_base(self.store.get_context_id());
 			peer_infos.sort_unstable_by_key(|x| {
 				if x.tx_base_fee < my_base_fee {
 					x.total_difficulty().to_num() / 2 // we don't want to see peers with lower than we are base fee
@@ -575,23 +630,29 @@ impl Peers {
 
 		// now clean up peer map based on the list to remove
 		{
-			let mut peers = match self.peers.try_write_for(LOCK_TIMEOUT) {
-				Some(peers) => peers,
-				None => {
-					error!("clean_peers: failed to get peers lock");
-					return;
-				}
-			};
+			let mut peers = self.peers.write().unwrap_or_else(|e| e.into_inner());
 			for addr in rm {
-				let _ = peers.get(&addr).map(|peer| peer.stop());
+				let _ = peers.get(&addr).map(|peer| {
+					self.update_stop_healthy_state(&addr);
+					peer.stop()
+				});
 				peers.remove(&addr);
 			}
 		}
 	}
 
 	pub fn stop(&self) {
-		let mut peers = self.peers.write();
+		// Swap the peers with empty map. Than stop all the peers
+		let mut peers: HashMap<PeerAddr, Arc<Peer>> = HashMap::new();
+		{
+			mem::swap(
+				&mut peers,
+				&mut *self.peers.write().unwrap_or_else(|e| e.into_inner()),
+			);
+		}
+
 		for peer in peers.values() {
+			self.update_stop_healthy_state(&peer.info.addr);
 			peer.stop();
 		}
 		for (_, peer) in peers.drain() {
@@ -603,7 +664,7 @@ impl Peers {
 	pub fn enough_outbound_peers(&self) -> bool {
 		let mut count = 0;
 		let mut matched_fee_base = 0;
-		let my_fee_base = global::get_accept_fee_base();
+		let my_fee_base = global::get_accept_fee_base(self.store.get_context_id());
 		for peer in self.iter().outbound().connected() {
 			count += 1;
 			if peer.info.tx_base_fee <= my_fee_base {
@@ -611,9 +672,11 @@ impl Peers {
 			}
 		}
 
+		let context_id = self.store.get_context_id();
+
 		let need_count = self
 			.config
-			.peer_min_preferred_outbound_count(self.is_sync_mode());
+			.peer_min_preferred_outbound_count(context_id, self.is_sync_mode());
 		if self.is_sync_mode() {
 			count >= need_count
 		} else {
@@ -623,28 +686,40 @@ impl Peers {
 	}
 
 	/// Removes those peers that seem to have expired
-	pub fn remove_expired(&self) {
+	pub fn remove_expired(&self, delete_peer_chances: u32) {
 		let now = Utc::now();
 
 		// Delete defunct peers from storage
-		let _ = self.store.delete_peers(|peer| {
-			let diff = now - Utc.timestamp_opt(peer.last_connected, 0).unwrap();
-
-			let should_remove = peer.flags == State::Defunct
-				&& diff > Duration::seconds(global::PEER_EXPIRATION_REMOVE_TIME);
+		let _ = self.store.delete_peers(delete_peer_chances, |peer| {
+			let should_remove = match Utc.timestamp_opt(peer.last_connected, 0) {
+				chrono::LocalResult::Single(last_connected) => {
+					let diff = now - last_connected;
+					let should_remove = peer.flags == State::Defunct
+						&& diff > Duration::seconds(global::PEER_EXPIRATION_REMOVE_TIME);
+					should_remove
+				}
+				_ => true,
+			};
 
 			if should_remove {
 				debug!(
-					"removing peer {:?}: last connected {} days {} hours {} minutes ago.",
-					peer.addr,
-					diff.num_days(),
-					diff.num_hours(),
-					diff.num_minutes()
+					"removing peer {:?}: last connected at {}",
+					peer.addr, peer.last_connected,
 				);
 			}
 
 			should_remove
 		});
+	}
+
+	// App session id, defines network
+	pub fn get_context_id(&self) -> u32 {
+		self.store.get_context_id()
+	}
+
+	/// Get the list of recently advertised peer.
+	pub fn get_advertised_peers(&self) -> Arc<RwLock<HashMap<PeerAddr, PeerAdvertised>>> {
+		self.advertised_peers.clone()
 	}
 }
 
@@ -683,7 +758,9 @@ impl ChainAdapter for Peers {
 		peer_info: &PeerInfo,
 		opts: chain::Options,
 	) -> Result<bool, chain::Error> {
-		let hash = b.hash();
+		let hash = b
+			.hash()
+			.map_err(|e| chain::Error::Other(format!("Block hash error, {}", e)))?;
 		if !self.adapter.block_received(b, peer_info, opts)? {
 			// if the peer sent us a block that's intrinsically bad
 			// they are either mistaken or malevolent, both of which require a ban
@@ -704,7 +781,9 @@ impl ChainAdapter for Peers {
 		cb: core::CompactBlock,
 		peer_info: &PeerInfo,
 	) -> Result<bool, chain::Error> {
-		let hash = cb.hash();
+		let hash = cb
+			.hash()
+			.map_err(|e| chain::Error::Other(format!("CompactBlock hash error, {}", e)))?;
 		if !self.adapter.compact_block_received(cb, peer_info)? {
 			// if the peer sent us a block that's intrinsically bad
 			// they are either mistaken or malevolent, both of which require a ban
@@ -765,11 +844,11 @@ impl ChainAdapter for Peers {
 		self.adapter.txhashset_archive_header()
 	}
 
-	fn get_tmp_dir(&self) -> PathBuf {
+	fn get_tmp_dir(&self) -> Result<PathBuf, chain::Error> {
 		self.adapter.get_tmp_dir()
 	}
 
-	fn get_tmpfile_pathname(&self, tmpfile_name: String) -> PathBuf {
+	fn get_tmpfile_pathname(&self, tmpfile_name: String) -> Result<PathBuf, chain::Error> {
 		self.adapter.get_tmpfile_pathname(tmpfile_name)
 	}
 
@@ -915,6 +994,7 @@ impl NetAdapter for Peers {
 		let peers: Vec<PeerData> = self
 			.find_peers(State::Healthy, capab)
 			.into_iter()
+			.filter(|p| p.last_connected > 0) // we want to return peers that this node was used at least once. We don't want spread falsed Healthy peers
 			.take(MAX_PEER_ADDRS as usize)
 			.collect();
 		trace!("find_peer_addrs: {} healthy peers picked", peers.len());
@@ -925,25 +1005,60 @@ impl NetAdapter for Peers {
 	fn peer_addrs_received(&self, peer_addrs: Vec<PeerAddr>) {
 		trace!("Received {} peer addrs, saving.", peer_addrs.len());
 		let mut to_save: Vec<PeerData> = Vec::new();
-		for pa in peer_addrs {
-			if let Ok(e) = self.exists_peer(&pa) {
-				if e {
-					continue;
+
+		if !peer_addrs.is_empty() {
+			// Updating history data
+			let mut advertised_peers = self
+				.advertised_peers
+				.write()
+				.unwrap_or_else(|e| e.into_inner());
+			let advertised_peers = &mut *advertised_peers;
+			let now = Utc::now().timestamp();
+			let expiration_time = now - ADVERTISED_PEERS_HISTORY;
+			advertised_peers.retain(|_addr, peer| peer.get_last_advertised_ts() >= expiration_time);
+			let chunk_size = peer_addrs.len();
+			for pa in &peer_addrs {
+				match advertised_peers.get_mut(&pa) {
+					Some(peer) => peer.set_advertised(chunk_size, now),
+					None => {
+						let _ = advertised_peers
+							.insert(pa.clone(), PeerAdvertised::new(pa.clone(), chunk_size, now));
+					}
 				}
 			}
-			let peer = PeerData {
-				addr: pa,
-				capabilities: Capabilities::UNKNOWN,
-				user_agent: "".to_string(),
-				flags: State::Healthy,
-				last_banned: 0,
-				ban_reason: ReasonForBan::None,
-				last_connected: 0,
+		}
+
+		for pa in peer_addrs {
+			if self.exists_peer(&pa).unwrap_or(false) {
+				continue;
+			}
+			let peer = match self.get_peer(&pa) {
+				Ok(peer) => PeerData {
+					addr: pa,
+					capabilities: peer.capabilities,
+					user_agent: peer.user_agent,
+					flags: State::Healthy,
+					last_banned: peer.last_banned,
+					ban_reason: peer.ban_reason,
+					last_connected: peer.last_connected,
+				},
+				Err(_) => PeerData {
+					addr: pa,
+					capabilities: Capabilities::UNKNOWN,
+					user_agent: "".to_string(),
+					flags: State::Healthy,
+					last_banned: 0,
+					ban_reason: ReasonForBan::None,
+					last_connected: 0,
+				},
 			};
 			to_save.push(peer);
 		}
-		if let Err(e) = self.save_peers(to_save) {
-			error!("Could not save received peer addresses: {:?}", e);
+		if !to_save.is_empty() {
+			info!("Received new healthy peers: {}", to_save.len());
+			if let Err(e) = self.save_peers(to_save) {
+				error!("Could not save received peer addresses: {:?}", e);
+			}
 		}
 	}
 
@@ -1052,9 +1167,13 @@ impl<I: Iterator<Item = Arc<Peer>>> PeersIter<I> {
 	/// Filter peers that support the provided capabilities.
 	pub fn with_min_height(self, height: u64) -> PeersIter<impl Iterator<Item = Arc<Peer>>> {
 		PeersIter {
-			iter: self
-				.iter
-				.filter(move |p| p.info.live_info.read().height >= height),
+			iter: self.iter.filter(move |p| {
+				p.info
+					.live_info
+					.read()
+					.unwrap_or_else(|e| e.into_inner())
+					.height >= height
+			}),
 		}
 	}
 

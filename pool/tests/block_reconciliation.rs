@@ -29,6 +29,7 @@ use std::sync::Arc;
 fn test_transaction_pool_block_reconciliation() {
 	util::init_test_logger();
 	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(false);
 	global::set_local_accept_fee_base(1);
 	let keychain: ExtKeychain = Keychain::from_random_seed(false).unwrap();
 
@@ -130,7 +131,9 @@ fn test_transaction_pool_block_reconciliation() {
 
 	let block_txs = &[block_tx_1, block_tx_2, block_tx_3, block_tx_4];
 	add_block(&chain, block_txs, &keychain);
-	let block = chain.get_block(&chain.head().unwrap().hash()).unwrap();
+	let block = chain
+		.get_block(&chain.head().unwrap().hash().unwrap())
+		.unwrap();
 
 	// Check the pool still contains everything we expect at this point.
 	assert_eq!(pool.total_size(), txs_to_add.len());

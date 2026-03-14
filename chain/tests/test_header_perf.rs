@@ -16,6 +16,7 @@
 use mwc_chain as chain;
 use mwc_core as core;
 use mwc_util as util;
+use std::collections::HashSet;
 
 #[macro_use]
 extern crate log;
@@ -32,25 +33,28 @@ mod chain_test_helper;
 
 fn test_header_perf_impl(is_test_chain: bool, src_root_dir: &str, dest_root_dir: &str) {
 	global::set_local_chain_type(global::ChainTypes::Mainnet);
-	let mut genesis = genesis::genesis_main();
+	let mut genesis = genesis::genesis_main(0);
 
 	if is_test_chain {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		genesis = pow::mine_genesis_block().unwrap();
+		genesis = pow::mine_genesis_block(0).unwrap();
 	}
+	global::set_local_nrd_enabled(false);
 
 	{
-		debug!("Reading Chain, genesis block: {}", genesis.hash());
+		debug!("Reading Chain, genesis block: {}", genesis.hash().unwrap());
 		let dummy_adapter = Arc::new(NoopAdapter {});
 
 		// The original chain we're reading from
 		let src_chain = Arc::new(
 			chain::Chain::init(
+				0,
 				src_root_dir.into(),
 				dummy_adapter.clone(),
 				genesis.clone(),
 				pow::verify_size,
 				false,
+				HashSet::new(),
 			)
 			.unwrap(),
 		);
@@ -58,20 +62,22 @@ fn test_header_perf_impl(is_test_chain: bool, src_root_dir: &str, dest_root_dir:
 		// And the output chain we're writing to
 		let dest_chain = Arc::new(
 			chain::Chain::init(
+				0,
 				dest_root_dir.into(),
 				dummy_adapter,
 				genesis.clone(),
 				pow::verify_size,
 				false,
+				HashSet::new(),
 			)
 			.unwrap(),
 		);
 
 		let sh = src_chain.get_header_by_height(0).unwrap();
-		debug!("Source Genesis - {}", sh.hash());
+		debug!("Source Genesis - {}", sh.hash().unwrap());
 
 		let dh = dest_chain.get_header_by_height(0).unwrap();
-		debug!("Destination Genesis - {}", dh.hash());
+		debug!("Destination Genesis - {}", dh.hash().unwrap());
 
 		let horizon_header = src_chain.txhashset_archive_header().unwrap();
 

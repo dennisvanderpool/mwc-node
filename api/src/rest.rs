@@ -25,6 +25,10 @@ use futures::channel::oneshot;
 use hyper::server::accept;
 use hyper::service::make_service_fn;
 use hyper::{Body, Request, Server, StatusCode};
+use mwc_util::run_global_async_block;
+use mwc_util::tokio::net::TcpListener;
+use mwc_util::tokio_rustls::rustls::{Certificate, PrivateKey};
+use mwc_util::tokio_rustls::TlsAcceptor;
 use rustls::ServerConfig;
 use rustls_pemfile as pemfile;
 use std::convert::Infallible;
@@ -32,10 +36,6 @@ use std::fs::File;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::{io, thread};
-use tokio::net::TcpListener;
-use tokio::runtime::Runtime;
-use tokio_rustls::rustls::{Certificate, PrivateKey};
-use tokio_rustls::TlsAcceptor;
 
 /// Errors that can be returned by an ApiEndpoint implementation.
 #[derive(Clone, Eq, PartialEq, Debug, thiserror::Error, Serialize, Deserialize)]
@@ -66,7 +66,7 @@ impl From<crate::chain::Error> for Error {
 }
 
 /// TLS config
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TLSConfig {
 	pub certificate: String,
 	pub private_key: String,
@@ -149,11 +149,10 @@ impl ApiServer {
 		addr: SocketAddr,
 		router: Router,
 		conf: Option<TLSConfig>,
-		api_chan: &'static mut (oneshot::Sender<()>, oneshot::Receiver<()>),
 	) -> Result<thread::JoinHandle<()>, Error> {
 		match conf {
-			Some(conf) => self.start_tls(addr, router, conf, api_chan),
-			None => self.start_no_tls(addr, router, api_chan),
+			Some(conf) => self.start_tls(addr, router, conf),
+			None => self.start_no_tls(addr, router),
 		}
 	}
 
@@ -162,21 +161,16 @@ impl ApiServer {
 		&mut self,
 		addr: SocketAddr,
 		router: Router,
-		api_chan: &'static mut (oneshot::Sender<()>, oneshot::Receiver<()>),
 	) -> Result<thread::JoinHandle<()>, Error> {
 		if self.shutdown_sender.is_some() {
 			return Err(Error::Internal(
 				"Can't start HTTP API server, it's running already".to_string(),
 			));
 		}
-		let rx = &mut api_chan.1;
-		let tx = &mut api_chan.0;
 
-		// Jones's trick to update memory
-		let m = oneshot::channel::<()>();
-		let tx = std::mem::replace(tx, m.0);
+		let (tx, rx): (oneshot::Sender<()>, oneshot::Receiver<()>) = oneshot::channel();
+
 		self.shutdown_sender = Some(tx);
-
 		thread::Builder::new()
 			.name("apis".to_string())
 			.spawn(move || {
@@ -193,10 +187,7 @@ impl ApiServer {
 					server.await
 				};
 
-				let rt = Runtime::new()
-					.map_err(|e| error!("HTTP API server error: {}", e))
-					.unwrap();
-				if let Err(e) = rt.block_on(server) {
+				if let Err(e) = run_global_async_block(server) {
 					error!("HTTP API server error: {}", e)
 				}
 			})
@@ -210,7 +201,6 @@ impl ApiServer {
 		addr: SocketAddr,
 		router: Router,
 		conf: TLSConfig,
-		api_chan: &'static mut (oneshot::Sender<()>, oneshot::Receiver<()>),
 	) -> Result<thread::JoinHandle<()>, Error> {
 		if self.shutdown_sender.is_some() {
 			return Err(Error::Internal(
@@ -218,12 +208,7 @@ impl ApiServer {
 			));
 		}
 
-		let rx = &mut api_chan.1;
-		let tx = &mut api_chan.0;
-
-		// Jones's trick to update memory
-		let m = oneshot::channel::<()>();
-		let tx = std::mem::replace(tx, m.0);
+		let (tx, rx): (oneshot::Sender<()>, oneshot::Receiver<()>) = oneshot::channel();
 		self.shutdown_sender = Some(tx);
 
 		// Building certificates here because we want to handle certificates failures with panic.
@@ -235,7 +220,9 @@ impl ApiServer {
 			.with_safe_defaults() // <- cipher suites
 			.with_no_client_auth()
 			.with_single_cert(certs, keys)
-			.expect("invalid key or certificate");
+			.map_err(|e| {
+				Error::Argument(format!("invalid key or certificate {:?}, {}", conf, e))
+			})?;
 
 		let acceptor = TlsAcceptor::from(Arc::new(config));
 
@@ -243,14 +230,16 @@ impl ApiServer {
 			.name("apis".to_string())
 			.spawn(move || {
 				let server = async move {
-					let listener = TcpListener::bind(&addr).await.expect("failed to bind");
+					let listener = TcpListener::bind(&addr).await.map_err(|e| {
+						Error::Internal(format!("Unable to to bind to {:?}, {}", addr, e))
+					})?;
 
 					let tls_stream = async_stream::stream! {
 						loop {
 							let (socket, _addr) = match listener.accept().await {
 								Ok(conn) => conn,
 								Err(e) => {
-									eprintln!("Error accepting connection: {}", e);
+									warn!("Error accepting connection: {}", e);
 									continue;
 								}
 							};
@@ -271,13 +260,12 @@ impl ApiServer {
 							rx.await.ok();
 						});
 
-					server.await
+					server
+						.await
+						.map_err(|e| Error::Internal(format!("Server running errpr, {}", e)))
 				};
 
-				let rt = Runtime::new()
-					.map_err(|e| error!("HTTP API server error: {}", e))
-					.unwrap();
-				if let Err(e) = rt.block_on(server) {
+				if let Err(e) = run_global_async_block(server) {
 					error!("HTTP API server error: {}", e)
 				}
 			})
@@ -286,16 +274,21 @@ impl ApiServer {
 
 	/// Stops the API server, it panics in case of error
 	pub fn stop(&mut self) -> bool {
-		if self.shutdown_sender.is_some() {
-			let tx = self.shutdown_sender.as_mut().unwrap();
-			let m = oneshot::channel::<()>();
-			let tx = std::mem::replace(tx, m.0);
-			tx.send(()).expect("Failed to stop API server");
-			info!("API server has been stopped");
-			true
-		} else {
-			error!("Can't stop API server, it's not running or doesn't spport stop operation");
-			false
+		match self.shutdown_sender.as_mut() {
+			Some(tx) => {
+				let m = oneshot::channel::<()>();
+				let tx = std::mem::replace(tx, m.0);
+				if tx.send(()).is_err() {
+					error!("Failed to stop API server");
+					return false;
+				}
+				info!("API server has been stopped");
+				true
+			}
+			None => {
+				error!("Can't stop API server, it's not running or doesn't support stop operation");
+				false
+			}
 		}
 	}
 }

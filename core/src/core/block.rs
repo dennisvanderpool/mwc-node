@@ -31,7 +31,6 @@ use crate::ser::{
 use chrono::prelude::{DateTime, Utc};
 use chrono::Duration;
 use keychain::{self, BlindingFactor};
-use std::convert::TryInto;
 use util::from_hex;
 use util::secp;
 use util::secp::Secp256k1;
@@ -177,8 +176,8 @@ impl Writeable for HeaderEntry {
 
 impl Hashed for HeaderEntry {
 	/// The hash of the underlying block.
-	fn hash(&self) -> Hash {
-		self.hash
+	fn hash(&self) -> Result<Hash, std::io::Error> {
+		Ok(self.hash)
 	}
 }
 
@@ -237,42 +236,23 @@ pub struct BlockHeader {
 }
 impl DefaultHashable for BlockHeader {}
 
-impl Default for BlockHeader {
-	fn default() -> BlockHeader {
-		BlockHeader {
-			version: HeaderVersion(1),
-			height: 0,
-			timestamp: DateTime::from_timestamp(0, 0).unwrap().to_utc(),
-			prev_hash: ZERO_HASH,
-			prev_root: ZERO_HASH,
-			output_root: ZERO_HASH,
-			range_proof_root: ZERO_HASH,
-			kernel_root: ZERO_HASH,
-			total_kernel_offset: BlindingFactor::zero(),
-			output_mmr_size: 0,
-			kernel_mmr_size: 0,
-			pow: ProofOfWork::default(),
-		}
-	}
-}
-
 impl PMMRable for BlockHeader {
 	type E = HeaderEntry;
 
-	fn as_elmt(&self) -> Self::E {
-		HeaderEntry {
-			hash: self.hash(),
+	fn as_elmt(&self) -> Result<Self::E, ser::Error> {
+		Ok(HeaderEntry {
+			hash: self.hash()?,
 			timestamp: self.timestamp.timestamp() as u64,
 			total_difficulty: self.total_difficulty(),
 			secondary_scaling: self.pow.secondary_scaling,
 			is_secondary: self.pow.is_secondary(),
-		}
+		})
 	}
 
 	// Size is hash + u64 + difficulty + u32 + u8.
 	fn elmt_size() -> Option<u16> {
 		const LEN: usize = Hash::LEN + 8 + Difficulty::LEN + 4 + 1;
-		Some(LEN.try_into().unwrap())
+		Some(LEN as u16)
 	}
 }
 
@@ -308,15 +288,13 @@ fn read_block_header<R: Reader>(reader: &mut R) -> Result<BlockHeader, ser::Erro
 		)));
 	}
 
-	let ts = DateTime::from_timestamp(timestamp, 0);
-	if ts.is_none() {
-		return Err(ser::Error::CorruptedData("Timestamp is None".into()));
-	}
+	let ts = DateTime::from_timestamp(timestamp, 0)
+		.ok_or(ser::Error::CorruptedData("Timestamp is None".into()))?;
 
 	Ok(BlockHeader {
 		version,
 		height,
-		timestamp: ts.unwrap(),
+		timestamp: ts,
 		prev_hash,
 		prev_root,
 		output_root,
@@ -337,6 +315,24 @@ impl Readable for BlockHeader {
 }
 
 impl BlockHeader {
+	/// Create empty block
+	pub fn default(context_id: u32) -> BlockHeader {
+		BlockHeader {
+			version: HeaderVersion(1),
+			height: 0,
+			timestamp: DateTime::from_timestamp(0, 0).unwrap().to_utc(),
+			prev_hash: ZERO_HASH,
+			prev_root: ZERO_HASH,
+			output_root: ZERO_HASH,
+			range_proof_root: ZERO_HASH,
+			kernel_root: ZERO_HASH,
+			total_kernel_offset: BlindingFactor::zero(),
+			output_mmr_size: 0,
+			kernel_mmr_size: 0,
+			pow: ProofOfWork::default(context_id),
+		}
+	}
+
 	/// Write the pre-hash portion of the header
 	pub fn write_pre_pow<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		self.version.write(writer)?;
@@ -373,6 +369,7 @@ impl BlockHeader {
 
 	/// Constructs a header given pre_pow string, nonce, and proof
 	pub fn from_pre_pow_and_proof(
+		context_id: u32,
 		pre_pow: String,
 		nonce: u64,
 		proof: Proof,
@@ -389,7 +386,7 @@ impl BlockHeader {
 		serialize_default(&mut header_bytes, &proof)?;
 
 		// Deserialize header from constructed bytes
-		Ok(deserialize_default(&mut &header_bytes[..])?)
+		Ok(deserialize_default(context_id, &mut &header_bytes[..])?)
 	}
 
 	/// Total number of outputs (spent and unspent) based on output MMR size committed to in this block.
@@ -415,16 +412,16 @@ impl BlockHeader {
 
 	/// The "overage" to use when verifying the kernel sums.
 	/// For a block header the overage is 0 - reward.
-	pub fn overage(&self) -> i64 {
+	pub fn overage(&self, context_id: u32) -> i64 {
 		// MWC strategy
-		(calc_mwc_block_reward(self.height) as i64)
+		(calc_mwc_block_reward(context_id, self.height) as i64)
 			.checked_neg()
 			.unwrap_or(0)
 	}
 
 	/// The "total overage" to use when verifying the kernel sums for a full
 	/// chain state. For a full chain state this is 0 - (height * reward).
-	pub fn total_overage(&self, genesis_had_reward: bool) -> i64 {
+	pub fn total_overage(&self, context_id: u32, genesis_had_reward: bool) -> i64 {
 		let reward_count = self.height;
 
 		// Legacy Grin strategy:
@@ -437,7 +434,7 @@ impl BlockHeader {
 		//if !genesis_had_reward {panic!("total_overage call with genesis_had_reward false");}
 
 		// MWC strategy:
-		(calc_mwc_block_overage(reward_count, genesis_had_reward) as i64)
+		(calc_mwc_block_overage(context_id, reward_count, genesis_had_reward) as i64)
 			.checked_neg()
 			.unwrap_or(0)
 	}
@@ -470,7 +467,7 @@ impl Readable for UntrustedBlockHeader {
 			// TODO add warning in p2p code if local time is too different from peers
 			let error_msg = format!(
 				"block header {} validation error: block time is more than 12 blocks in future",
-				header.hash()
+				header.hash()?
 			);
 			error!("{}", error_msg);
 			return Err(ser::Error::CorruptedData(error_msg));
@@ -480,25 +477,26 @@ impl Readable for UntrustedBlockHeader {
 		// We want to do this here because blocks can be pretty large
 		// and we want to halt processing as early as possible.
 		// If we receive an invalid block version then the peer is not on our hard-fork.
-		if !consensus::valid_header_version(header.height, header.version) {
+		if !consensus::valid_header_version(reader.get_context_id(), header.height, header.version)
+		{
 			return Err(ser::Error::InvalidBlockVersion(format!(
 				"Get header at height {} with version {}",
 				header.height, header.version.0
 			)));
 		}
 
-		if !header.pow.is_primary() && !header.pow.is_secondary() {
+		if !header.pow.is_primary(reader.get_context_id()) && !header.pow.is_secondary() {
 			let error_msg = format!(
 				"block header {} validation error: invalid edge bits",
-				header.hash()
+				header.hash()?
 			);
 			error!("{}", error_msg);
 			return Err(ser::Error::CorruptedData(error_msg));
 		}
-		if let Err(e) = verify_size(&header) {
+		if let Err(e) = verify_size(reader.get_context_id(), &header) {
 			let error_msg = format!(
 				"block header {} validation error: invalid POW: {}",
-				header.hash(),
+				header.hash()?,
 				e
 			);
 			error!("{}", error_msg);
@@ -508,7 +506,7 @@ impl Readable for UntrustedBlockHeader {
 		// Validate global output and kernel MMR sizes against upper bounds based on block height.
 		let global_weight =
 			Transaction::weight_for_size(0, header.output_mmr_count(), header.kernel_mmr_count());
-		if global_weight > global::max_block_weight() * (header.height + 1) {
+		if global_weight > global::max_block_weight(reader.get_context_id()) * (header.height + 1) {
 			return Err(ser::Error::CorruptedData(
 				"Tx global weight is exceed the limit".to_string(),
 			));
@@ -532,7 +530,7 @@ pub struct Block {
 
 impl Hashed for Block {
 	/// The hash of the underlying block.
-	fn hash(&self) -> Hash {
+	fn hash(&self) -> Result<Hash, std::io::Error> {
 		self.header.hash()
 	}
 }
@@ -576,17 +574,15 @@ impl Committed for Block {
 	}
 }
 
-/// Default properties for a block, everything zeroed out and empty vectors.
-impl Default for Block {
-	fn default() -> Block {
+impl Block {
+	/// Default properties for a block, everything zeroed out and empty vectors.
+	pub fn default(context_id: u32) -> Block {
 		Block {
-			header: Default::default(),
+			header: BlockHeader::default(context_id),
 			body: Default::default(),
 		}
 	}
-}
 
-impl Block {
 	/// Builds a new block from the header of the previous block, a vector of
 	/// transactions and the private key that will receive the reward. Checks
 	/// that all transactions are valid and calculates the Merkle tree.
@@ -596,6 +592,7 @@ impl Block {
 	///
 	#[warn(clippy::new_ret_no_self)]
 	pub fn new(
+		context_id: u32,
 		prev: &BlockHeader,
 		txs: &[Transaction],
 		difficulty: Difficulty,
@@ -603,6 +600,7 @@ impl Block {
 		secp: &Secp256k1,
 	) -> Result<Block, Error> {
 		let mut block = Block::from_reward(
+			context_id,
 			prev,
 			txs,
 			reward_output.0,
@@ -613,8 +611,8 @@ impl Block {
 
 		// Now set the pow on the header so block hashing works as expected.
 		{
-			let proof_size = global::proofsize();
-			block.header.pow.proof = Proof::random(proof_size);
+			let proof_size = global::proofsize(context_id);
+			block.header.pow.proof = Proof::random(context_id, proof_size);
 		}
 
 		Ok(block)
@@ -624,7 +622,12 @@ impl Block {
 	/// Note: caller must validate the block themselves, we do not validate it
 	/// here.
 	pub fn hydrate_from(cb: CompactBlock, txs: &[Transaction]) -> Result<Block, Error> {
-		trace!("block: hydrate_from: {}, {} txs", cb.hash(), txs.len(),);
+		trace!(
+			"block: hydrate_from: {}, {} txs",
+			cb.hash()
+				.map_err(|e| Error::Other(format!("Build hash error, {}", e)))?,
+			txs.len()
+		);
 
 		let header = cb.header.clone();
 
@@ -660,10 +663,10 @@ impl Block {
 	}
 
 	/// Build a new empty block from a specified header
-	pub fn with_header(header: BlockHeader) -> Block {
+	pub fn with_header(context_id: u32, header: BlockHeader) -> Block {
 		Block {
 			header,
-			..Default::default()
+			..Block::default(context_id)
 		}
 	}
 
@@ -671,6 +674,7 @@ impl Block {
 	/// a vector of transactions and the reward information. Checks
 	/// that all transactions are valid and calculates the Merkle tree.
 	pub fn from_reward(
+		context_id: u32,
 		prev: &BlockHeader,
 		txs: &[Transaction],
 		reward_out: Output,
@@ -694,16 +698,13 @@ impl Block {
 
 		// Determine the height and associated version for the new header.
 		let height = prev.height + 1;
-		let version = consensus::header_version(height);
+		let version = consensus::header_version(context_id, height);
 
 		let now = Utc::now().timestamp();
 
-		let ts = DateTime::from_timestamp(now, 0);
-		if ts.is_none() {
-			return Err(Error::Other("Converting Utc::now() into timestamp".into()));
-		}
+		let timestamp = DateTime::from_timestamp(now, 0)
+			.ok_or(Error::Other("Converting Utc::now() into timestamp".into()))?;
 
-		let timestamp = ts.unwrap();
 		// Now build the block with all the above information.
 		// Note: We have not validated the block here.
 		// Caller must validate the block as necessary.
@@ -712,13 +713,15 @@ impl Block {
 				version,
 				height,
 				timestamp,
-				prev_hash: prev.hash(),
+				prev_hash: prev
+					.hash()
+					.map_err(|e| Error::Other(format!("Build hash error, {}", e)))?,
 				total_kernel_offset,
 				pow: ProofOfWork {
 					total_difficulty: difficulty + prev.pow.total_difficulty,
-					..Default::default()
+					..ProofOfWork::default(context_id)
 				},
-				..Default::default()
+				..BlockHeader::default(context_id)
 			},
 			body: agg_tx.into(),
 		};
@@ -759,8 +762,8 @@ impl Block {
 	/// * kernel signature verification (on the body)
 	/// * coinbase sum verification
 	/// * kernel sum verification
-	pub fn validate_read(&self) -> Result<(), Error> {
-		self.body.validate_read(Weighting::AsBlock)?;
+	pub fn validate_read(&self, context_id: u32) -> Result<(), Error> {
+		self.body.validate_read(context_id, Weighting::AsBlock)?;
 		self.verify_kernel_lock_heights()?;
 		Ok(())
 	}
@@ -789,19 +792,20 @@ impl Block {
 	/// trees, reward, etc.
 	pub fn validate(
 		&self,
+		context_id: u32,
 		prev_kernel_offset: &BlindingFactor,
 		secp: &Secp256k1,
 	) -> Result<Commitment, Error> {
-		self.body.validate(Weighting::AsBlock, secp)?;
+		self.body.validate(context_id, Weighting::AsBlock, secp)?;
 
 		self.verify_kernel_lock_heights()?;
-		self.verify_nrd_kernels_for_header_version()?;
-		self.verify_coinbase(secp)?;
+		self.verify_nrd_kernels_for_header_version(context_id)?;
+		self.verify_coinbase(context_id, secp)?;
 
 		// take the kernel offset for this block (block offset minus previous) and
 		// verify.body.outputs and kernel sums
 		let (_utxo_sum, kernel_sum) = self.verify_kernel_sums(
-			self.header.overage(),
+			self.header.overage(context_id),
 			self.block_kernel_offset(prev_kernel_offset.clone(), secp)?,
 			secp,
 		)?;
@@ -812,7 +816,7 @@ impl Block {
 	/// Validate the coinbase.body.outputs generated by miners.
 	/// Check the sum of coinbase-marked outputs match
 	/// the sum of coinbase-marked kernels accounting for fees.
-	pub fn verify_coinbase(&self, secp: &Secp256k1) -> Result<(), Error> {
+	pub fn verify_coinbase(&self, context_id: u32, secp: &Secp256k1) -> Result<(), Error> {
 		let cb_outs = self
 			.body
 			.outputs
@@ -828,7 +832,8 @@ impl Block {
 			.collect::<Vec<&TxKernel>>();
 
 		{
-			let over_commit = secp.commit_value(reward(self.total_fees(), self.header.height))?;
+			let over_commit =
+				secp.commit_value(reward(context_id, self.total_fees(), self.header.height))?;
 
 			let out_adjust_sum =
 				secp.commit_sum(map_vec!(cb_outs, |x| x.commitment()), vec![over_commit])?;
@@ -861,9 +866,9 @@ impl Block {
 	// NRD kernels are not valid if the global feature flag is disabled.
 	// NRD kernels were introduced in HF3 and are not valid for block version < 4.
 	// Blocks prior to HF3 containing any NRD kernel(s) are invalid.
-	fn verify_nrd_kernels_for_header_version(&self) -> Result<(), Error> {
+	fn verify_nrd_kernels_for_header_version(&self, context_id: u32) -> Result<(), Error> {
 		if self.kernels().iter().any(|k| k.is_nrd()) {
-			if !global::is_nrd_enabled() {
+			if !global::is_nrd_enabled(context_id) {
 				return Err(Error::NRDKernelNotEnabled);
 			}
 			if self.header.version < HeaderVersion(4) {
@@ -896,10 +901,11 @@ impl Readable for UntrustedBlock {
 		// Treat any validation issues as data corruption.
 		// An example of this would be reading a block
 		// that exceeded the allowed number of inputs.
-		body.validate_read(Weighting::AsBlock).map_err(|e| {
-			error!("read validation error: {}", e);
-			ser::Error::CorruptedData(format!("Fail to validate Tx body, {}", e))
-		})?;
+		body.validate_read(reader.get_context_id(), Weighting::AsBlock)
+			.map_err(|e| {
+				error!("read validation error: {}", e);
+				ser::Error::CorruptedData(format!("Fail to validate Tx body, {}", e))
+			})?;
 		let block = Block {
 			header: header.into(),
 			body,

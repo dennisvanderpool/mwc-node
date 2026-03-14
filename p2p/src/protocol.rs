@@ -23,7 +23,9 @@ use crate::msg::{
 	SegmentRequest, SegmentResponse, StartHeadersHashResponse, TxHashSetArchive, Type,
 };
 use crate::serv::Server;
+use crate::tor::arti::is_valid_onion_v3;
 use crate::types::{Error, NetAdapter, PeerAddr, PeerInfo};
+use mwc_core::core::hash::Hash;
 use std::sync::Arc;
 
 pub struct Protocol {
@@ -65,7 +67,7 @@ impl MessageHandler for Protocol {
 					ReasonForBan::BadRequest,
 					"Message::Attachment received but we never requested it",
 				);
-				return Err(Error::BadMessage);
+				return Err(Error::BadMessage("Unexpected Message::Attachment".into()));
 			}
 
 			Message::Ping(ping) => {
@@ -77,6 +79,7 @@ impl MessageHandler for Protocol {
 						height: adapter.total_height()?,
 					},
 					self.peer_info.version,
+					self.server.get_context_id(),
 				)?)
 			}
 
@@ -100,7 +103,12 @@ impl MessageHandler for Protocol {
 				debug!("handle_payload: GetTransaction: {}", h);
 				let tx = adapter.get_transaction(h);
 				if let Some(tx) = tx {
-					Consumed::Response(Msg::new(Type::Transaction, tx, self.peer_info.version)?)
+					Consumed::Response(Msg::new(
+						Type::Transaction,
+						tx,
+						self.peer_info.version,
+						self.server.get_context_id(),
+					)?)
 				} else {
 					Consumed::None
 				}
@@ -122,7 +130,12 @@ impl MessageHandler for Protocol {
 				trace!("handle_payload: GetBlock: {}", h);
 				let bo = adapter.get_block(h, &self.peer_info);
 				if let Some(b) = bo {
-					Consumed::Response(Msg::new(Type::Block, b, self.peer_info.version)?)
+					Consumed::Response(Msg::new(
+						Type::Block,
+						b,
+						self.peer_info.version,
+						self.server.get_context_id(),
+					)?)
 				} else {
 					Consumed::None
 				}
@@ -133,7 +146,7 @@ impl MessageHandler for Protocol {
 				debug!(
 					"handle_payload: received block {}, {}",
 					b.header.height,
-					b.hash()
+					b.hash().unwrap_or(Hash::default())
 				);
 				// We default to NONE opts here as we do not know know yet why this block was
 				// received.
@@ -145,8 +158,15 @@ impl MessageHandler for Protocol {
 
 			Message::GetCompactBlock(h) => {
 				if let Some(b) = adapter.get_block(h, &self.peer_info) {
-					let cb: CompactBlock = b.into();
-					Consumed::Response(Msg::new(Type::CompactBlock, cb, self.peer_info.version)?)
+					let cb: CompactBlock = CompactBlock::from(b).map_err(|e| {
+						Error::Internal(format!("Unable to build COmpact block, {}", e))
+					})?;
+					Consumed::Response(Msg::new(
+						Type::CompactBlock,
+						cb,
+						self.peer_info.version,
+						self.server.get_context_id(),
+					)?)
 				} else {
 					Consumed::None
 				}
@@ -180,7 +200,7 @@ impl MessageHandler for Protocol {
 					}
 					Err(e) => {
 						warn!(
-							"Unable to delete expected TOR temp peer: {}, Error: {}",
+							"Unable to get expected TOR temp peer: {}, Error: {}",
 							self.peer_info.addr, e
 						);
 					}
@@ -212,6 +232,7 @@ impl MessageHandler for Protocol {
 					Type::Headers,
 					Headers { headers },
 					self.peer_info.version,
+					self.server.get_context_id(),
 				)?)
 			}
 
@@ -255,29 +276,40 @@ impl MessageHandler for Protocol {
 					Type::PeerAddrs,
 					PeerAddrs { peers },
 					self.peer_info.version,
+					self.server.get_context_id(),
 				)?)
 			}
 
 			Message::PeerAddrs(peer_addrs) => {
 				let mut peers: Vec<PeerAddr> = Vec::new();
+				let self_address = self.server.get_self_onion_address()?;
 				for peer in peer_addrs.peers {
 					match peer.clone() {
 						PeerAddr::Onion(address) => {
-							let self_address = self.server.self_onion_address.as_ref();
-							if self_address.is_none() {
-								peers.push(peer);
-							} else {
-								if &address != self_address.unwrap() {
-									peers.push(peer);
-								} else {
-									debug!("Not pushing self onion address = {}", address);
+							if is_valid_onion_v3(&address) {
+								match &self_address {
+									Some(self_address) => {
+										if address != *self_address {
+											debug!("Pushing peer address {:?}", peer);
+											peers.push(peer);
+										} else {
+											debug!("Not pushing self onion address = {}", address);
+										}
+									}
+									None => {
+										debug!("Pushing peer address {:?}", peer);
+										peers.push(peer);
+									}
 								}
+							} else {
+								debug!("Skipping peer with invalid onion address {:?}", peer);
 							}
 						}
 						PeerAddr::Ip(_) => {
 							if peer.is_loopback() {
 								debug!("Not pushing loopback addresse = {:?}", peer);
 							} else {
+								debug!("Pushing peer address {:?}", peer);
 								peers.push(peer);
 							}
 						}
@@ -294,7 +326,9 @@ impl MessageHandler for Protocol {
 				);
 
 				let txhashset_header = self.adapter.txhashset_archive_header()?;
-				let txhashset_header_hash = txhashset_header.hash();
+				let txhashset_header_hash = txhashset_header
+					.hash()
+					.map_err(|e| Error::Internal(format!("Header hash error, {}", e)))?;
 				let txhashset = self.adapter.txhashset_read(txhashset_header_hash);
 
 				if let Some(txhashset) = txhashset {
@@ -307,6 +341,7 @@ impl MessageHandler for Protocol {
 							bytes: file_sz,
 						},
 						self.peer_info.version,
+						self.server.get_context_id(),
 					)?;
 					resp.add_attachment(txhashset.reader);
 					Consumed::Response(resp)
@@ -322,7 +357,7 @@ impl MessageHandler for Protocol {
 					ReasonForBan::BadRequest,
 					"txhashset archive received but we never requested it",
 				);
-				return Err(Error::BadMessage);
+				return Err(Error::BadMessage("Unexpected TxHashSetArchive".into()));
 			}
 			Message::StartHeadersHashRequest(sm_req) => {
 				debug!(
@@ -340,15 +375,19 @@ impl MessageHandler for Protocol {
 									headers_root_hash: segmenter.headers_root()?,
 								},
 								self.peer_info.version,
+								self.server.get_context_id(),
 							)?)
 						} else {
 							Consumed::Response(Msg::new(
 								Type::HasAnotherArchiveHeader,
 								&ArchiveHeaderData {
 									height: header.height,
-									hash: header.hash(),
+									hash: header.hash().map_err(|e| {
+										Error::Internal(format!("Header hash error, {}", e))
+									})?,
 								},
 								self.peer_info.version,
+								self.server.get_context_id(),
 							)?)
 						}
 					}
@@ -398,6 +437,7 @@ impl MessageHandler for Protocol {
 							},
 						},
 						self.peer_info.version,
+						self.server.get_context_id(),
 					)?),
 					Err(chain::Error::SegmenterHeaderMismatch(hash, height)) => {
 						Consumed::Response(Msg::new(
@@ -407,6 +447,7 @@ impl MessageHandler for Protocol {
 								hash: hash,
 							},
 							self.peer_info.version,
+							self.server.get_context_id(),
 						)?)
 					}
 					Err(e) => {
@@ -440,7 +481,9 @@ impl MessageHandler for Protocol {
 				match self.adapter.prepare_segmenter() {
 					Ok(segmenter) => {
 						let header = segmenter.header();
-						let header_hash = header.hash();
+						let header_hash = header
+							.hash()
+							.map_err(|e| Error::Internal(format!("Header hash error, {}", e)))?;
 						if header_hash == sm_req.hash && header.height == sm_req.height {
 							if let Ok(bitmap_root_hash) = segmenter.bitmap_root() {
 								// we can start the sync process, let's prepare the segmenter
@@ -452,6 +495,7 @@ impl MessageHandler for Protocol {
 										output_bitmap_root: bitmap_root_hash,
 									},
 									self.peer_info.version,
+									self.server.get_context_id(),
 								)?)
 							} else {
 								Consumed::None
@@ -464,6 +508,7 @@ impl MessageHandler for Protocol {
 									hash: header_hash,
 								},
 								self.peer_info.version,
+								self.server.get_context_id(),
 							)?)
 						}
 					}
@@ -490,6 +535,7 @@ impl MessageHandler for Protocol {
 							segment: segment.into(),
 						},
 						self.peer_info.version,
+						self.server.get_context_id(),
 					)?),
 					Err(chain::Error::SegmenterHeaderMismatch(hash, height)) => {
 						Consumed::Response(Msg::new(
@@ -499,6 +545,7 @@ impl MessageHandler for Protocol {
 								hash: hash,
 							},
 							self.peer_info.version,
+							self.server.get_context_id(),
 						)?)
 					}
 					Err(e) => {
@@ -523,6 +570,7 @@ impl MessageHandler for Protocol {
 							},
 						},
 						self.peer_info.version,
+						self.server.get_context_id(),
 					)?),
 					Err(chain::Error::SegmenterHeaderMismatch(hash, height)) => {
 						Consumed::Response(Msg::new(
@@ -532,6 +580,7 @@ impl MessageHandler for Protocol {
 								hash: hash,
 							},
 							self.peer_info.version,
+							self.server.get_context_id(),
 						)?)
 					}
 					Err(e) => {
@@ -553,6 +602,7 @@ impl MessageHandler for Protocol {
 							segment,
 						},
 						self.peer_info.version,
+						self.server.get_context_id(),
 					)?),
 					Err(chain::Error::SegmenterHeaderMismatch(hash, height)) => {
 						Consumed::Response(Msg::new(
@@ -562,6 +612,7 @@ impl MessageHandler for Protocol {
 								hash: hash,
 							},
 							self.peer_info.version,
+							self.server.get_context_id(),
 						)?)
 					}
 					Err(e) => {
@@ -584,6 +635,7 @@ impl MessageHandler for Protocol {
 							segment,
 						},
 						self.peer_info.version,
+						self.server.get_context_id(),
 					)?),
 					Err(chain::Error::SegmenterHeaderMismatch(hash, height)) => {
 						Consumed::Response(Msg::new(
@@ -593,6 +645,7 @@ impl MessageHandler for Protocol {
 								hash: hash,
 							},
 							self.peer_info.version,
+							self.server.get_context_id(),
 						)?)
 					}
 					Err(e) => {
