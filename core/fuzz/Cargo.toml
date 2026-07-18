@@ -3,10 +3,11 @@ name = "mwc_core-fuzz"
 version = "0.0.3"
 authors = ["Mwc Developers <info@mwc.mw>"]
 publish = false
-edition = "2018"
+edition = "2024"
 
 [dependencies]
 libfuzzer-sys = "0.4.0"
+mwc_crates = { path = "../../mwc_crates"}
 mwc_core = { path = ".."}
 mwc_keychain = { path = "../../keychain"}
 
